@@ -1,0 +1,49 @@
+{
+  "name": "forgelens",
+  "version": "0.1.0",
+  "private": true,
+  "description": "From a bug report to an evidence-backed engineering investigation.",
+  "packageManager": "pnpm@11.10.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "dev:web": "pnpm --filter @forgelens/web dev",
+    "dev:api": "pnpm --filter @forgelens/api dev",
+    "dev:worker": "pnpm --filter @forgelens/worker dev",
+    "dev:analyzer": "uv --directory services/analyzer run uvicorn analyzer.main:app --host 0.0.0.0 --port 8000 --reload",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "lint:py": "uv --directory services/analyzer run ruff check .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "format:py": "uv --directory services/analyzer run ruff format --check .",
+    "typecheck": "turbo run typecheck",
+    "typecheck:py": "uv --directory services/analyzer run mypy src tests",
+    "test": "turbo run test",
+    "test:py": "uv --directory services/analyzer run pytest",
+    "test:e2e": "playwright test",
+    "db:generate": "pnpm --filter @forgelens/database db:generate",
+    "db:migrate": "pnpm --filter @forgelens/database db:migrate",
+    "db:push": "pnpm --filter @forgelens/database db:push",
+    "infra:up": "docker-compose up -d",
+    "infra:down": "docker-compose down",
+    "infra:logs": "docker-compose logs -f"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.26.0",
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.18",
+    "eslint": "^9.26.0",
+    "eslint-config-prettier": "^10.1.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "eslint-plugin-react-refresh": "^0.4.20",
+    "prettier": "^3.5.3",
+    "turbo": "^2.5.3",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.32.1",
+    "vitest": "^3.1.3"
+  }
+}

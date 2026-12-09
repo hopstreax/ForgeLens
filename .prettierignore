@@ -1,0 +1,13 @@
+dist
+build
+node_modules
+.turbo
+coverage
+playwright-report
+test-results
+pnpm-lock.yaml
+services/analyzer/.venv
+services/analyzer/.pytest_cache
+services/analyzer/.mypy_cache
+services/analyzer/.ruff_cache
+packages/database/src/generated

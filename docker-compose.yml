@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: forgelens-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-forgelens}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-forgelens_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-forgelens}
+    ports:
+      - '${POSTGRES_PORT:-5432}:5432'
+    volumes:
+      - forgelens_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-forgelens} -d ${POSTGRES_DB:-forgelens}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+
+  redis:
+    image: redis:7-alpine
+    container_name: forgelens-redis
+    restart: unless-stopped
+    command: ['redis-server', '--appendonly', 'yes']
+    ports:
+      - '${REDIS_PORT:-6379}:6379'
+    volumes:
+      - forgelens_redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 256m
+
+volumes:
+  forgelens_postgres_data:
+  forgelens_redis_data:
