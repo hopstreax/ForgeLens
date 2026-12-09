@@ -1,0 +1,7 @@
+{
+  "canonicalUrl": "https://github.com/forgelens/sample-repo",
+  "provider": "GITHUB",
+  "owner": "forgelens",
+  "name": "sample-repo",
+  "defaultBranch": "main"
+}

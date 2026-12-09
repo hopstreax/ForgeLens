@@ -15,3 +15,99 @@ model SystemMetadata {
 
   @@map("system_metadata")
 }
+
+enum RepositoryProvider {
+  GITHUB
+  GITLAB
+  BITBUCKET
+  GENERIC_GIT
+}
+
+enum RepositoryStatus {
+  ACTIVE
+  ARCHIVED
+  ERROR
+}
+
+enum IngestionStatus {
+  PENDING
+  QUEUED
+  FETCHING
+  SNAPSHOTTING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum IndexingStatus {
+  PENDING
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+/// Registered Git repository tracked by ForgeLens.
+model Repository {
+  id            String               @id @default(uuid())
+  canonicalUrl  String               @unique @map("canonical_url")
+  provider      RepositoryProvider
+  owner         String
+  name          String
+  defaultBranch String?              @map("default_branch")
+  status        RepositoryStatus     @default(ACTIVE)
+  createdAt     DateTime             @default(now()) @map("created_at")
+  updatedAt     DateTime             @updatedAt @map("updated_at")
+  revisions     RepositoryRevision[]
+
+  @@unique([provider, owner, name])
+  @@index([status])
+  @@map("repositories")
+}
+
+/// Immutable Git commit snapshot belonging to a registered repository.
+model RepositoryRevision {
+  id             String            @id @default(uuid())
+  repositoryId   String            @map("repository_id")
+  repository     Repository        @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  commitSha      String            @map("commit_sha") @db.VarChar(40)
+  requestedRef   String            @map("requested_ref")
+  commitMessage  String?           @map("commit_message")
+  authorName     String?           @map("author_name")
+  authorEmail    String?           @map("author_email")
+  committedAt    DateTime?         @map("committed_at")
+  snapshotStatus IngestionStatus   @default(PENDING) @map("snapshot_status")
+  snapshotError  String?           @map("snapshot_error")
+  attemptCount   Int               @default(0) @map("attempt_count")
+  lastAttemptAt  DateTime?         @map("last_attempt_at")
+  completedAt    DateTime?         @map("completed_at")
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+  indexes        RepositoryIndex[]
+
+  @@unique([repositoryId, commitSha])
+  @@index([repositoryId, snapshotStatus])
+  @@index([snapshotStatus])
+  @@map("repository_revisions")
+}
+
+/// Deterministic indexing metadata for a specific commit revision and analyzer version.
+model RepositoryIndex {
+  id              String             @id @default(uuid())
+  revisionId      String             @map("revision_id")
+  revision        RepositoryRevision @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  analyzerVersion String             @map("analyzer_version")
+  idempotencyKey  String             @unique @map("idempotency_key")
+  status          IndexingStatus     @default(PENDING)
+  errorCode       String?            @map("error_code")
+  errorMessage    String?            @map("error_message")
+  startedAt       DateTime?          @map("started_at")
+  completedAt     DateTime?          @map("completed_at")
+  createdAt       DateTime           @default(now()) @map("created_at")
+  updatedAt       DateTime           @updatedAt @map("updated_at")
+
+  @@unique([revisionId, analyzerVersion])
+  @@index([revisionId, status])
+  @@map("repository_indexes")
+}

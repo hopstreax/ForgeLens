@@ -1,0 +1,13 @@
+{
+  "contractVersion": "v99",
+  "repositoryId": "not-a-uuid",
+  "revisionId": "22222222-2222-4222-8222-222222222222",
+  "commitSha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+  "requestedRef": "main",
+  "status": "UNKNOWN_STATE",
+  "attemptCount": -1,
+  "error": null,
+  "lastAttemptAt": null,
+  "completedAt": null,
+  "updatedAt": "invalid-date"
+}
