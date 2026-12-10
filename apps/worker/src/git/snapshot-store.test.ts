@@ -162,4 +162,49 @@ describe('Immutable bare snapshot storage', () => {
       verifyBareSnapshot(missingPath, '0'.repeat(40), testExecOpts, 50 * 1024 * 1024),
     ).rejects.toThrow('does not exist');
   });
+
+  it('recovers when snapshot was published on disk before DB verification and refuses corrupt verified snapshot', async () => {
+    const crashRepoId = '44444444-4444-4444-8444-444444444444';
+    // 1. Snapshot published on disk, but DB has not yet marked it VERIFIED
+    const first = await ensureImmutableBareSnapshot({
+      storageDir,
+      repositoryId: crashRepoId,
+      remoteUrl: bareRemoteUrl,
+      commitSha: commit2Sha,
+      resolvedRef: 'refs/heads/main',
+      execOptions: testExecOpts,
+      maxSnapshotBytes: 50 * 1024 * 1024,
+      existingVerifiedInDb: false,
+    });
+    expect(first.reused).toBe(false);
+
+    // 2. Subsequent execution with existingVerifiedInDb=false detects, verifies, and reuses it
+    const recovered = await ensureImmutableBareSnapshot({
+      storageDir,
+      repositoryId: crashRepoId,
+      remoteUrl: bareRemoteUrl,
+      commitSha: commit2Sha,
+      resolvedRef: 'refs/heads/main',
+      execOptions: testExecOpts,
+      maxSnapshotBytes: 50 * 1024 * 1024,
+      existingVerifiedInDb: false,
+    });
+    expect(recovered.reused).toBe(true);
+
+    // 3. Corrupt the bare snapshot on disk; if existingVerifiedInDb=true, must fail loudly (never silently reuse)
+    const targetPath = resolveSnapshotPath(storageDir, first.storageKey);
+    await fs.rm(path.join(targetPath, 'objects'), { recursive: true, force: true });
+    await expect(
+      ensureImmutableBareSnapshot({
+        storageDir,
+        repositoryId: crashRepoId,
+        remoteUrl: bareRemoteUrl,
+        commitSha: commit2Sha,
+        resolvedRef: 'refs/heads/main',
+        execOptions: testExecOpts,
+        maxSnapshotBytes: 50 * 1024 * 1024,
+        existingVerifiedInDb: true,
+      }),
+    ).rejects.toThrow();
+  });
 });

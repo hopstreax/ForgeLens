@@ -8,6 +8,7 @@ import {
   ActiveLeaseHeldError,
   type IngestionExecutionDeps,
   processRepositoryIngestion,
+  renewIngestionLease,
 } from './repository-ingestion.js';
 
 interface MemoryIngestion {
@@ -395,5 +396,234 @@ describe('processRepositoryIngestion', () => {
       { deps: makeDeps() },
     );
     expect(staleOutcome).toEqual({ status: 'skipped', reason: 'stale_generation' });
+  });
+
+  it('renews lease during a fetch longer than leaseMs and stops heartbeat on completion and error', async () => {
+    const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
+    const initialNow = new Date('2026-12-10T12:00:00Z');
+    let renewCount = 0;
+    const origUpdateMany = prisma.repositoryIngestion.updateMany;
+    prisma.repositoryIngestion.updateMany = (async (args: {
+      where?: { claimToken?: string };
+      data?: Record<string, unknown>;
+    }) => {
+      if (
+        args.where &&
+        'claimToken' in args.where &&
+        args.data &&
+        'leaseExpiresAt' in args.data &&
+        !('status' in args.data)
+      ) {
+        renewCount += 1;
+      }
+      return (origUpdateMany as (a: unknown) => Promise<{ count: number }>)(args);
+    }) as unknown as typeof origUpdateMany;
+
+    const outcome = await processRepositoryIngestion(makeJob(), prisma, logger, {
+      now: initialNow,
+      leaseMs: 120,
+      leaseRenewIntervalMs: 30,
+      deps: makeDeps({
+        ensureSnapshot: async ({ repositoryId, commitSha }) => {
+          await new Promise((r) => setTimeout(r, 200));
+          return {
+            storageKey: `repos/${repositoryId}/${commitSha}.git`,
+            objectFormat: 'sha1',
+            sizeBytes: 1024,
+            reused: false,
+          };
+        },
+      }),
+    });
+
+    expect(outcome.status).toBe('completed');
+    expect(renewCount).toBeGreaterThanOrEqual(2);
+    expect(getRecord()?.status).toBe('COMPLETED');
+
+    const countAtEnd = renewCount;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(renewCount).toBe(countAtEnd);
+  });
+
+  it('rejects lease renewal for stale claimToken and stale generation', async () => {
+    const { prisma } = createMockIngestionPrisma(
+      makeQueuedRecord({
+        status: 'PROCESSING',
+        generation: 2,
+        claimToken: 'valid-token',
+      }),
+    );
+
+    expect(
+      await renewIngestionLease(prisma, {
+        ingestionId: '22222222-2222-4222-8222-222222222222',
+        generation: 2,
+        claimToken: 'stale-token',
+        leaseMs: 60_000,
+      }),
+    ).toBe(false);
+
+    expect(
+      await renewIngestionLease(prisma, {
+        ingestionId: '22222222-2222-4222-8222-222222222222',
+        generation: 1,
+        claimToken: 'valid-token',
+        leaseMs: 60_000,
+      }),
+    ).toBe(false);
+
+    expect(
+      await renewIngestionLease(prisma, {
+        ingestionId: '22222222-2222-4222-8222-222222222222',
+        generation: 2,
+        claimToken: 'valid-token',
+        leaseMs: 60_000,
+      }),
+    ).toBe(true);
+  });
+
+  it('aborts fetch and prevents completion when lease renewal fails', async () => {
+    const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
+    const origUpdateMany = prisma.repositoryIngestion.updateMany;
+    prisma.repositoryIngestion.updateMany = (async (args: { data?: Record<string, unknown> }) => {
+      if (args.data && 'leaseExpiresAt' in args.data && !('status' in args.data)) {
+        return { count: 0 }; // Simulate ownership lost
+      }
+      return (origUpdateMany as (a: unknown) => Promise<{ count: number }>)(args);
+    }) as unknown as typeof origUpdateMany;
+
+    let observedAborted = false;
+    const outcome = await processRepositoryIngestion(makeJob(), prisma, logger, {
+      leaseMs: 90,
+      leaseRenewIntervalMs: 25,
+      deps: makeDeps({
+        ensureSnapshot: async ({ repositoryId, commitSha, execOptions }) => {
+          await new Promise((r) => setTimeout(r, 120));
+          observedAborted = execOptions.signal?.aborted ?? false;
+          return {
+            storageKey: `repos/${repositoryId}/${commitSha}.git`,
+            objectFormat: 'sha1',
+            sizeBytes: 1024,
+            reused: false,
+          };
+        },
+      }),
+    });
+
+    expect(observedAborted).toBe(true);
+    expect(outcome).toEqual({ status: 'skipped', reason: 'lease_lost' });
+    expect(getRecord()?.status).not.toBe('COMPLETED');
+  });
+
+  it('renews lease during slow ref resolution and aborts if lease is lost during RESOLVING_REF', async () => {
+    const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
+    let renewCount = 0;
+    const origUpdateMany = prisma.repositoryIngestion.updateMany;
+    prisma.repositoryIngestion.updateMany = (async (args: { data?: Record<string, unknown> }) => {
+      if (args.data && 'leaseExpiresAt' in args.data && !('status' in args.data)) {
+        renewCount += 1;
+      }
+      return (origUpdateMany as (a: unknown) => Promise<{ count: number }>)(args);
+    }) as unknown as typeof origUpdateMany;
+
+    const outcome = await processRepositoryIngestion(makeJob(), prisma, logger, {
+      leaseMs: 120,
+      leaseRenewIntervalMs: 30,
+      deps: makeDeps({
+        resolveRef: async () => {
+          await new Promise((r) => setTimeout(r, 180));
+          return {
+            commitSha: VALID_SHA,
+            refType: 'branch',
+            resolvedRef: 'refs/heads/main',
+          };
+        },
+      }),
+    });
+
+    expect(outcome.status).toBe('completed');
+    expect(renewCount).toBeGreaterThanOrEqual(2);
+    expect(getRecord()?.status).toBe('COMPLETED');
+
+    // Lease loss during RESOLVING_REF must prevent ensureSnapshot and DB completion
+    const { prisma: lostPrisma, getRecord: getLostRecord } =
+      createMockIngestionPrisma(makeQueuedRecord());
+    const origLostUpdateMany = lostPrisma.repositoryIngestion.updateMany;
+    lostPrisma.repositoryIngestion.updateMany = (async (args: {
+      data?: Record<string, unknown>;
+    }) => {
+      if (args.data && 'leaseExpiresAt' in args.data && !('status' in args.data)) {
+        return { count: 0 };
+      }
+      return (origLostUpdateMany as (a: unknown) => Promise<{ count: number }>)(args);
+    }) as unknown as typeof origLostUpdateMany;
+
+    let ensureSnapshotCalled = false;
+    await expect(
+      processRepositoryIngestion(makeJob(), lostPrisma, logger, {
+        leaseMs: 90,
+        leaseRenewIntervalMs: 25,
+        deps: makeDeps({
+          resolveRef: async (_u, _r, execOpts) => {
+            await new Promise((r) => setTimeout(r, 120));
+            if (execOpts.signal?.aborted) {
+              throw new Error('aborted during ref resolution');
+            }
+            return {
+              commitSha: VALID_SHA,
+              refType: 'branch',
+              resolvedRef: 'refs/heads/main',
+            };
+          },
+          ensureSnapshot: async () => {
+            ensureSnapshotCalled = true;
+            return {
+              storageKey: 'x',
+              objectFormat: 'sha1',
+              sizeBytes: 1,
+              reused: false,
+            };
+          },
+        }),
+      }),
+    ).rejects.toThrow('aborted during ref resolution');
+
+    expect(ensureSnapshotCalled).toBe(false);
+    expect(getLostRecord()?.status).not.toBe('COMPLETED');
+  });
+
+  it('prevents overlapping lease renewals when a renewal call is delayed', async () => {
+    const { prisma } = createMockIngestionPrisma(makeQueuedRecord());
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const origUpdateMany = prisma.repositoryIngestion.updateMany;
+    prisma.repositoryIngestion.updateMany = (async (args: { data?: Record<string, unknown> }) => {
+      if (args.data && 'leaseExpiresAt' in args.data && !('status' in args.data)) {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((r) => setTimeout(r, 70));
+        inFlight -= 1;
+      }
+      return (origUpdateMany as (a: unknown) => Promise<{ count: number }>)(args);
+    }) as unknown as typeof origUpdateMany;
+
+    const outcome = await processRepositoryIngestion(makeJob(), prisma, logger, {
+      leaseMs: 120,
+      leaseRenewIntervalMs: 15,
+      deps: makeDeps({
+        ensureSnapshot: async ({ repositoryId, commitSha }) => {
+          await new Promise((r) => setTimeout(r, 180));
+          return {
+            storageKey: `repos/${repositoryId}/${commitSha}.git`,
+            objectFormat: 'sha1',
+            sizeBytes: 1024,
+            reused: false,
+          };
+        },
+      }),
+    });
+
+    expect(outcome.status).toBe('completed');
+    expect(maxConcurrent).toBe(1);
   });
 });

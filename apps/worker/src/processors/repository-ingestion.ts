@@ -66,10 +66,49 @@ export interface IngestionExecutionDeps {
 
 export interface ProcessIngestionOptions {
   leaseMs?: number;
+  leaseRenewIntervalMs?: number;
   now?: Date;
   config?: Partial<IngestionWorkerConfig>;
   allowLocalFileForTesting?: boolean;
   deps?: IngestionExecutionDeps;
+}
+
+export async function renewIngestionLease(
+  prisma: PrismaClient,
+  input: {
+    ingestionId: string;
+    generation: number;
+    claimToken: string;
+    leaseMs: number;
+  },
+): Promise<boolean> {
+  if (typeof (prisma as { $executeRaw?: unknown }).$executeRaw === 'function') {
+    const leaseSeconds = Math.max(1, Math.ceil(input.leaseMs / 1000));
+    const affected = await prisma.$executeRaw`
+      UPDATE repository_ingestions
+      SET
+        lease_expires_at = NOW() + (${leaseSeconds} * INTERVAL '1 second'),
+        updated_at = NOW()
+      WHERE id = ${input.ingestionId}
+        AND status = 'PROCESSING'
+        AND generation = ${input.generation}
+        AND claim_token = ${input.claimToken}
+    `;
+    return affected === 1;
+  }
+
+  const updated = await prisma.repositoryIngestion.updateMany({
+    where: {
+      id: input.ingestionId,
+      status: 'PROCESSING',
+      generation: input.generation,
+      claimToken: input.claimToken,
+    },
+    data: {
+      leaseExpiresAt: new Date(Date.now() + input.leaseMs),
+    },
+  });
+  return updated.count === 1;
 }
 
 function isPrismaUniqueConstraintError(err: unknown): boolean {
@@ -247,6 +286,57 @@ export async function processRepositoryIngestion(
   let activeRevisionId: string | null = null;
   let activeStorageKey: string | null = null;
 
+  const abortController = new AbortController();
+  const renewIntervalMs = options.leaseRenewIntervalMs ?? Math.max(50, Math.floor(leaseMs / 3));
+  let leaseLost = false;
+  let renewInFlight = false;
+  let heartbeatStopped = false;
+
+  const stopHeartbeat = () => {
+    if (heartbeatStopped) return;
+    heartbeatStopped = true;
+    clearInterval(heartbeatTimer);
+  };
+
+  const heartbeatTimer = setInterval(() => {
+    if (heartbeatStopped || renewInFlight || leaseLost) {
+      return;
+    }
+    renewInFlight = true;
+    void renewIngestionLease(prisma, {
+      ingestionId: payload.ingestionId,
+      generation: payload.generation,
+      claimToken,
+      leaseMs,
+    })
+      .then((ok) => {
+        if (heartbeatStopped) return;
+        if (!ok) {
+          leaseLost = true;
+          stopHeartbeat();
+          logger.warn(logCtx, 'Lease renewal rejected (ownership lost); aborting execution');
+          abortController.abort(new Error('Worker lease ownership lost during execution'));
+        }
+      })
+      .catch((err) => {
+        if (heartbeatStopped) return;
+        leaseLost = true;
+        stopHeartbeat();
+        logger.error(
+          { ...logCtx, err: err instanceof Error ? err.message : 'Unknown renewal error' },
+          'Lease renewal failed; aborting execution',
+        );
+        abortController.abort(new Error('Worker lease renewal failed'));
+      })
+      .finally(() => {
+        renewInFlight = false;
+      });
+  }, renewIntervalMs);
+
+  if (typeof heartbeatTimer.unref === 'function') {
+    heartbeatTimer.unref();
+  }
+
   try {
     const repository = await prisma.repository.findUnique({
       where: { id: payload.repositoryId },
@@ -281,6 +371,7 @@ export async function processRepositoryIngestion(
     const execOptions: GitExecOptions = {
       timeoutMs: config.gitFetchTimeoutMs,
       maxOutputBytes: config.gitMaxOutputBytes,
+      signal: abortController.signal,
       ...(options.allowLocalFileForTesting !== undefined
         ? { allowLocalFileForTesting: options.allowLocalFileForTesting }
         : {}),
@@ -351,6 +442,11 @@ export async function processRepositoryIngestion(
       existingVerifiedInDb,
     });
 
+    if (leaseLost || abortController.signal.aborted) {
+      logger.warn(logCtx, 'Lease lost before snapshot verification persistence; aborting');
+      return { status: 'skipped', reason: 'lease_lost' };
+    }
+
     // Stage 3: Verify & persist snapshot + revision + ingestion completion
     const stageVerify = await prisma.repositoryIngestion.updateMany({
       where: {
@@ -363,7 +459,7 @@ export async function processRepositoryIngestion(
         executionStage: 'VERIFYING_SNAPSHOT',
       },
     });
-    if (stageVerify.count === 0) {
+    if (stageVerify.count === 0 || leaseLost || abortController.signal.aborted) {
       logger.warn(logCtx, 'Ingestion lease lost before VERIFYING_SNAPSHOT stage');
       return { status: 'skipped', reason: 'lease_lost' };
     }
@@ -389,6 +485,7 @@ export async function processRepositoryIngestion(
       },
     });
 
+    stopHeartbeat();
     assertIngestionTransition('PROCESSING', 'COMPLETED');
     const completed = await prisma.repositoryIngestion.updateMany({
       where: {
@@ -428,6 +525,7 @@ export async function processRepositoryIngestion(
       storageKey: snapshotResult.storageKey,
     };
   } catch (err) {
+    stopHeartbeat();
     const rawMessage = err instanceof Error ? err.message : 'Unknown ingestion error';
     const message = sanitizeErrorMessage(rawMessage, config.snapshotStorageDir);
     const errorCode = err instanceof GitExecutionError ? err.code : 'INGESTION_PROCESSING_ERROR';
@@ -483,5 +581,7 @@ export async function processRepositoryIngestion(
       throw new UnrecoverableError(message);
     }
     throw err;
+  } finally {
+    stopHeartbeat();
   }
 }

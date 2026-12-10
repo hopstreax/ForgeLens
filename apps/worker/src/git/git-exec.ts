@@ -19,6 +19,7 @@ export interface GitExecOptions {
   timeoutMs: number;
   maxOutputBytes: number;
   allowLocalFileForTesting?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface GitExecResult {
@@ -180,6 +181,11 @@ export async function execGit(args: string[], options: GitExecOptions): Promise<
   const fullArgs = [...buildHardenedGitConfigArgs(options.allowLocalFileForTesting), ...args];
 
   return new Promise<GitExecResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new GitExecutionError('GIT_ABORTED', 'Git operation aborted before start', true));
+      return;
+    }
+
     const child = spawn('git', fullArgs, {
       cwd: options.cwd,
       env: buildSanitizedGitEnv(),
@@ -193,10 +199,22 @@ export async function execGit(args: string[], options: GitExecOptions): Promise<
     let totalBytes = 0;
     let settled = false;
 
+    const onAbort = () => {
+      finishError(
+        new GitExecutionError(
+          'GIT_ABORTED',
+          'Git operation aborted due to lost worker lease',
+          true,
+        ),
+      );
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
     const finishError = (err: GitExecutionError) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
       if (!child.killed) {
         child.kill('SIGKILL');
       }
@@ -241,6 +259,7 @@ export async function execGit(args: string[], options: GitExecOptions): Promise<
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
 
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');

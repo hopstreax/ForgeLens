@@ -185,54 +185,101 @@ export async function ensureImmutableBareSnapshot(options: {
   try {
     await execGit(['init', '--bare', '--', tempBareRepo], options.execOptions);
 
-    // Fetch exact commitSha first; if remote disallows raw-SHA want and we have a ref,
-    // fetch the ref into a temporary ref and strictly verify it still points to commitSha.
+    // Best-effort during-fetch directory size monitor (does not replace OS/container quotas)
+    const fetchAbort = new AbortController();
+    const onParentAbort = () => fetchAbort.abort(options.execOptions.signal?.reason);
+    if (options.execOptions.signal?.aborted) {
+      fetchAbort.abort(options.execOptions.signal.reason);
+    } else {
+      options.execOptions.signal?.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    let sizeExceeded = false;
+    let sizeCheckInFlight = false;
+    const sizeMonitor = setInterval(() => {
+      if (sizeCheckInFlight || sizeExceeded) return;
+      sizeCheckInFlight = true;
+      void getDirectorySizeBytes(tempWorkDir)
+        .then((bytes) => {
+          if (bytes > options.maxSnapshotBytes) {
+            sizeExceeded = true;
+            fetchAbort.abort(new Error('Snapshot storage limit exceeded during fetch'));
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          sizeCheckInFlight = false;
+        });
+    }, 250);
+    if (typeof sizeMonitor.unref === 'function') {
+      sizeMonitor.unref();
+    }
+
+    const fetchExecOptions: GitExecOptions = {
+      ...options.execOptions,
+      signal: fetchAbort.signal,
+    };
+
     try {
-      await execGit(
-        [
-          '-C',
-          tempBareRepo,
-          'fetch',
-          '--no-tags',
-          '--depth=1',
-          '--no-recurse-submodules',
-          '--',
-          options.remoteUrl,
-          options.commitSha,
-        ],
-        options.execOptions,
-      );
-    } catch (fetchErr) {
-      if (options.resolvedRef === options.commitSha) {
-        throw fetchErr;
-      }
-
-      await execGit(
-        [
-          '-C',
-          tempBareRepo,
-          'fetch',
-          '--no-tags',
-          '--depth=1',
-          '--no-recurse-submodules',
-          '--',
-          options.remoteUrl,
-          `+${options.resolvedRef}:refs/forgelens/resolved`,
-        ],
-        options.execOptions,
-      );
-
-      const fetchedTip = await execGit(
-        ['-C', tempBareRepo, 'rev-parse', '--verify', 'refs/forgelens/resolved^{commit}'],
-        options.execOptions,
-      );
-      if (fetchedTip.stdout.trim().toLowerCase() !== options.commitSha) {
-        throw new GitExecutionError(
-          'REF_MOVED_DURING_FETCH',
-          `Remote ref ${options.resolvedRef} moved from ${options.commitSha} to ${fetchedTip.stdout.trim()} during fetch`,
-          true,
+      // Fetch exact commitSha first; if remote disallows raw-SHA want and we have a ref,
+      // fetch the ref into a temporary ref and strictly verify it still points to commitSha.
+      try {
+        await execGit(
+          [
+            '-C',
+            tempBareRepo,
+            'fetch',
+            '--no-tags',
+            '--depth=1',
+            '--no-recurse-submodules',
+            '--',
+            options.remoteUrl,
+            options.commitSha,
+          ],
+          fetchExecOptions,
         );
+      } catch (fetchErr) {
+        if (sizeExceeded) {
+          throw new GitExecutionError(
+            'SNAPSHOT_TOO_LARGE',
+            `Snapshot exceeded limit (${options.maxSnapshotBytes} bytes) during fetch`,
+            false,
+          );
+        }
+        if (fetchAbort.signal.aborted || options.resolvedRef === options.commitSha) {
+          throw fetchErr;
+        }
+
+        await execGit(
+          [
+            '-C',
+            tempBareRepo,
+            'fetch',
+            '--no-tags',
+            '--depth=1',
+            '--no-recurse-submodules',
+            '--',
+            options.remoteUrl,
+            `+${options.resolvedRef}:refs/forgelens/resolved`,
+          ],
+          fetchExecOptions,
+        );
+
+        const fetchedTip = await execGit(
+          ['-C', tempBareRepo, 'rev-parse', '--verify', 'refs/forgelens/resolved^{commit}'],
+          fetchExecOptions,
+        );
+        if (fetchedTip.stdout.trim().toLowerCase() !== options.commitSha) {
+          throw new GitExecutionError(
+            'REF_MOVED_DURING_FETCH',
+            `Remote ref ${options.resolvedRef} moved from ${options.commitSha} to ${fetchedTip.stdout.trim()} during fetch`,
+            true,
+          );
+        }
       }
+    } finally {
+      clearInterval(sizeMonitor);
+      options.execOptions.signal?.removeEventListener('abort', onParentAbort);
     }
 
     const verified = await verifyBareSnapshot(
