@@ -7,25 +7,15 @@ import {
 } from '@forgelens/contracts';
 import { checkDatabaseHealth, type PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
+import { AppError } from './errors.js';
+import { registerRepositoryRoutes } from './modules/repositories/repository.routes.js';
+
+export { AppError };
 
 export interface BuildAppOptions {
   logger: Logger;
   prisma: PrismaClient;
   version?: string;
-}
-
-export class AppError extends Error {
-  readonly statusCode: number;
-  readonly code: string;
-  readonly details?: unknown;
-
-  constructor(statusCode: number, code: string, message: string, details?: unknown) {
-    super(message);
-    this.name = 'AppError';
-    this.statusCode = statusCode;
-    this.code = code;
-    this.details = details;
-  }
 }
 
 export function buildApp(options: BuildAppOptions) {
@@ -99,7 +89,7 @@ export function buildApp(options: BuildAppOptions) {
     return reply.status(isReady ? 200 : 503).send(body);
   });
 
-  // Reserved prefix for Milestone 1+ domain modules
+  // Milestone 1+ domain modules
   app.register(
     async (v1) => {
       v1.get('/', async (_request, reply) => {
@@ -109,6 +99,8 @@ export function buildApp(options: BuildAppOptions) {
           status: 'reserved',
         });
       });
+
+      registerRepositoryRoutes(v1, options.prisma);
     },
     { prefix: '/api/v1' },
   );

@@ -90,6 +90,13 @@ export const CreateRepositoryRequestSchema = z.object({
 });
 export type CreateRepositoryRequest = z.infer<typeof CreateRepositoryRequestSchema>;
 
+export const RegisterRepositoryRequestSchema = z.object({
+  url: z.string().trim().min(1, 'Repository URL is required').max(2048),
+  provider: RepositoryProviderSchema.optional(),
+  defaultBranch: z.string().trim().min(1).max(255).optional(),
+});
+export type RegisterRepositoryRequest = z.infer<typeof RegisterRepositoryRequestSchema>;
+
 export const RepositoryDtoSchema = z.object({
   id: z.string().uuid(),
   canonicalUrl: CanonicalRepoUrlSchema,
