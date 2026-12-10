@@ -1,0 +1,83 @@
+{
+  "contractVersion": "v1",
+  "revisionId": "11111111-1111-4111-8111-111111111111",
+  "commitSha": "0123456789abcdef0123456789abcdef01234567",
+  "indexId": "22222222-2222-4222-8222-222222222222",
+  "generation": 1,
+  "versionInfo": {
+    "contractVersion": "v1",
+    "analyzerVersion": "0.1.0",
+    "normalizationVersion": "1.0.0",
+    "treeSitterVersion": "0.24.0",
+    "tsGrammarVersion": "0.23.2",
+    "jsGrammarVersion": "0.23.1",
+    "typescriptVersion": "5.7.3",
+    "effectiveVersionHash": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "semanticStatus": "DEGRADED",
+  "semanticFailureReason": "Subproject packages/web/tsconfig.json exceeded memory limit",
+  "indexedFileCount": 2,
+  "symbols": [
+    {
+      "symbolId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "revisionId": "11111111-1111-4111-8111-111111111111",
+      "filePath": "packages/core/src/index.ts",
+      "name": "coreFn",
+      "fullyQualifiedName": "packages/core/src/index.ts::coreFn",
+      "kind": "FUNCTION",
+      "visibility": "PUBLIC",
+      "isExported": true,
+      "isDefaultExport": false,
+      "parentSymbolId": null,
+      "overloadIndex": 0,
+      "signature": "() => void",
+      "parameters": [],
+      "returnType": "void",
+      "startLine": 1,
+      "startColumn": 1,
+      "endLine": 1,
+      "endColumn": 35,
+      "language": "typescript",
+      "syntaxSource": "TREE_SITTER",
+      "semanticSource": "TS_COMPILER_API",
+      "analyzerVersion": "0.1.0"
+    },
+    {
+      "symbolId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "revisionId": "11111111-1111-4111-8111-111111111111",
+      "filePath": "packages/web/src/app.tsx",
+      "name": "App",
+      "fullyQualifiedName": null,
+      "kind": "FUNCTION",
+      "visibility": null,
+      "isExported": true,
+      "isDefaultExport": true,
+      "parentSymbolId": null,
+      "overloadIndex": 0,
+      "signature": null,
+      "parameters": [],
+      "returnType": null,
+      "startLine": 1,
+      "startColumn": 1,
+      "endLine": 5,
+      "endColumn": 2,
+      "language": "tsx",
+      "syntaxSource": "TREE_SITTER",
+      "semanticSource": null,
+      "analyzerVersion": "0.1.0"
+    }
+  ],
+  "moduleEdges": [],
+  "diagnostics": [
+    {
+      "filePath": "packages/web/tsconfig.json",
+      "severity": "WARNING",
+      "code": "COMPILER_OOM",
+      "message": "TypeScript compiler adapter hit heap limit for subproject; retained Tree-sitter symbols",
+      "startLine": null,
+      "startColumn": null,
+      "source": "TS_COMPILER_API"
+    }
+  ],
+  "durationMs": 8200
+}

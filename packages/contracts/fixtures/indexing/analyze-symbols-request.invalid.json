@@ -1,0 +1,18 @@
+{
+  "contractVersion": "v99",
+  "revisionId": "not-a-uuid",
+  "commitSha": "short-sha",
+  "indexId": "22222222-2222-4222-8222-222222222222",
+  "generation": 0,
+  "analyzerVersion": "invalid",
+  "enableCompilerEnrichment": true,
+  "files": [],
+  "configFiles": [],
+  "limits": {
+    "parseTimeoutMs": 10,
+    "compilerTimeoutMs": 15000,
+    "maxFileBytes": 100,
+    "maxAstNodes": 10,
+    "compilerMaxOldSpaceMb": 16
+  }
+}

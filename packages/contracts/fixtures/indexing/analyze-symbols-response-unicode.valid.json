@@ -1,0 +1,49 @@
+{
+  "contractVersion": "v1",
+  "revisionId": "11111111-1111-4111-8111-111111111111",
+  "commitSha": "0123456789abcdef0123456789abcdef01234567",
+  "indexId": "22222222-2222-4222-8222-222222222222",
+  "generation": 1,
+  "versionInfo": {
+    "contractVersion": "v1",
+    "analyzerVersion": "0.1.0",
+    "normalizationVersion": "1.0.0",
+    "treeSitterVersion": "0.24.0",
+    "tsGrammarVersion": "0.23.2",
+    "jsGrammarVersion": "0.23.1",
+    "typescriptVersion": "5.7.3",
+    "effectiveVersionHash": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "semanticStatus": "FULL",
+  "semanticFailureReason": null,
+  "indexedFileCount": 1,
+  "symbols": [
+    {
+      "symbolId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "revisionId": "11111111-1111-4111-8111-111111111111",
+      "filePath": "src/unicode_🚀.ts",
+      "name": "café",
+      "fullyQualifiedName": "src/unicode_🚀.ts::café",
+      "kind": "FUNCTION",
+      "visibility": "PUBLIC",
+      "isExported": true,
+      "isDefaultExport": false,
+      "parentSymbolId": null,
+      "overloadIndex": 0,
+      "signature": "() => string",
+      "parameters": [],
+      "returnType": "string",
+      "startLine": 1,
+      "startColumn": 12,
+      "endLine": 1,
+      "endColumn": 46,
+      "language": "typescript",
+      "syntaxSource": "TREE_SITTER",
+      "semanticSource": "TS_COMPILER_API",
+      "analyzerVersion": "0.1.0"
+    }
+  ],
+  "moduleEdges": [],
+  "diagnostics": [],
+  "durationMs": 12
+}

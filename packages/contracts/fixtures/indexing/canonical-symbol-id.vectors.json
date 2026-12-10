@@ -1,0 +1,28 @@
+{
+  "vectors": [
+    {
+      "label": "unicode_path_normalization_and_overload",
+      "input": {
+        "filePath": "/src\\café\\🚀.ts",
+        "scopePath": ["CLASS:UserService#0", "BLOCK#1"],
+        "kind": "METHOD",
+        "name": "café",
+        "overloadIndex": 1
+      },
+      "expectedSerialized": "[\"v1\",\"src/café/🚀.ts\",[\"CLASS:UserService#0\",\"BLOCK#1\"],\"METHOD\",\"café\",1]",
+      "expectedSymbolId": "079bb6b87ad9a27af1f0014f97eae4c8203ed78aa32dd639ad61126feec9a851"
+    },
+    {
+      "label": "anonymous_top_level",
+      "input": {
+        "filePath": "src/index.ts",
+        "scopePath": [],
+        "kind": "FUNCTION",
+        "name": null,
+        "overloadIndex": 0
+      },
+      "expectedSerialized": "[\"v1\",\"src/index.ts\",[],\"FUNCTION\",\"<anonymous>\",0]",
+      "expectedSymbolId": "68adc958d76b1695d5f13083ddef6eef6680bf695a2f103e9098098f63f237b5"
+    }
+  ]
+}
