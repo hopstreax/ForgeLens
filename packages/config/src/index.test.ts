@@ -12,9 +12,12 @@ describe('config', () => {
   });
 
   it('parses valid Worker environment with defaults', () => {
-    const parsed = parseEnv(WorkerEnvSchema, {});
+    const parsed = parseEnv(WorkerEnvSchema, {
+      DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/forgelens',
+    });
     expect(parsed.REDIS_URL).toBe('redis://localhost:6379');
     expect(parsed.WORKER_HEALTH_PORT).toBe(3002);
+    expect(parsed.WORKER_CONCURRENCY).toBe(1);
   });
 
   it('throws a clear error when required env vars are missing', () => {

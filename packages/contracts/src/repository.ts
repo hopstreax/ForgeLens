@@ -33,6 +33,7 @@ export type RepositoryStatus = z.infer<typeof RepositoryStatusSchema>;
 export const IngestionStatusSchema = z.enum([
   'PENDING',
   'QUEUED',
+  'PROCESSING',
   'FETCHING',
   'SNAPSHOTTING',
   'COMPLETED',
@@ -52,16 +53,28 @@ export const IndexingStatusSchema = z.enum([
 export type IndexingStatus = z.infer<typeof IndexingStatusSchema>;
 
 export const TERMINAL_INGESTION_STATUSES: readonly IngestionStatus[] = ['COMPLETED', 'CANCELLED'];
+export const ACTIVE_INGESTION_STATUSES: readonly IngestionStatus[] = [
+  'PENDING',
+  'QUEUED',
+  'PROCESSING',
+  'FETCHING',
+  'SNAPSHOTTING',
+];
 
 export const ALLOWED_INGESTION_TRANSITIONS: Record<IngestionStatus, readonly IngestionStatus[]> = {
   PENDING: ['QUEUED', 'FAILED', 'CANCELLED'],
-  QUEUED: ['FETCHING', 'FAILED', 'CANCELLED'],
+  QUEUED: ['PROCESSING', 'FETCHING', 'FAILED', 'CANCELLED'],
+  PROCESSING: ['QUEUED', 'COMPLETED', 'FAILED', 'CANCELLED'],
   FETCHING: ['SNAPSHOTTING', 'FAILED', 'CANCELLED'],
   SNAPSHOTTING: ['COMPLETED', 'FAILED', 'CANCELLED'],
   FAILED: ['QUEUED'],
   COMPLETED: [],
   CANCELLED: [],
 };
+
+export function isActiveIngestionStatus(status: IngestionStatus): boolean {
+  return ACTIVE_INGESTION_STATUSES.includes(status);
+}
 
 export function isTerminalIngestionStatus(status: IngestionStatus): boolean {
   return TERMINAL_INGESTION_STATUSES.includes(status);
@@ -183,3 +196,79 @@ export const IngestionStatusResponseSchema = z.object({
   updatedAt: z.string().datetime(),
 });
 export type IngestionStatusResponse = z.infer<typeof IngestionStatusResponseSchema>;
+
+export const REPOSITORY_INGESTION_QUEUE = 'repository-ingestion' as const;
+export const OUTBOX_EVENT_INGESTION_REQUESTED = 'repository.ingestion.requested.v1' as const;
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return /\s/.test(value);
+}
+
+export const RequestedRefSchema = z
+  .string()
+  .trim()
+  .min(1, 'Requested ref is required')
+  .max(255, 'Requested ref must be at most 255 characters')
+  .refine((val) => !hasControlOrWhitespace(val), {
+    message: 'Requested ref must not contain whitespace or control characters',
+  })
+  .refine((val) => !val.includes('..') && !val.startsWith('/') && !val.endsWith('/'), {
+    message: 'Requested ref contains invalid path sequence',
+  });
+
+export const IdempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(1, 'Idempotency key cannot be empty')
+  .max(128, 'Idempotency key must be at most 128 characters')
+  .regex(/^[a-zA-Z0-9._:-]+$/, 'Idempotency key contains invalid characters');
+
+export const RequestRepositoryIngestionSchema = z.object({
+  requestedRef: RequestedRefSchema,
+  idempotencyKey: IdempotencyKeySchema.optional(),
+});
+export type RequestRepositoryIngestion = z.infer<typeof RequestRepositoryIngestionSchema>;
+
+export const RepositoryIngestionDtoSchema = z.object({
+  id: z.string().uuid(),
+  repositoryId: z.string().uuid(),
+  revisionId: z.string().uuid().nullable(),
+  requestedRef: z.string().min(1),
+  idempotencyKey: z.string().nullable(),
+  status: IngestionStatusSchema,
+  attemptCount: z.number().int().nonnegative(),
+  generation: z.number().int().positive(),
+  errorCode: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  startedAt: z.string().datetime().nullable(),
+  completedAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type RepositoryIngestionDto = z.infer<typeof RepositoryIngestionDtoSchema>;
+
+export const RepositoryIngestionResponseSchema = z.object({
+  contractVersion: z.literal(REPOSITORY_CONTRACT_VERSION),
+  ingestion: RepositoryIngestionDtoSchema,
+});
+export type RepositoryIngestionResponse = z.infer<typeof RepositoryIngestionResponseSchema>;
+
+export const OutboxIngestionRequestedPayloadSchema = z.object({
+  schemaVersion: z.literal(REPOSITORY_CONTRACT_VERSION),
+  ingestionId: z.string().uuid(),
+  repositoryId: z.string().uuid(),
+  requestedRef: RequestedRefSchema,
+  generation: z.number().int().positive(),
+});
+export type OutboxIngestionRequestedPayload = z.infer<typeof OutboxIngestionRequestedPayloadSchema>;
+
+export const RepositoryIngestionJobPayloadSchema = OutboxIngestionRequestedPayloadSchema.extend({
+  outboxEventId: z.string().uuid(),
+});
+export type RepositoryIngestionJobPayload = z.infer<typeof RepositoryIngestionJobPayloadSchema>;

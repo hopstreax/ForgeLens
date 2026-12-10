@@ -18,8 +18,12 @@ export type ApiEnv = z.infer<typeof ApiEnvSchema>;
 export const WorkerEnvSchema = z.object({
   NODE_ENV: NodeEnvSchema,
   LOG_LEVEL: LogLevelSchema,
+  DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
   WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65535).default(3002),
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(1),
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(1000),
+  OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(50).default(10),
 });
 export type WorkerEnv = z.infer<typeof WorkerEnvSchema>;
 

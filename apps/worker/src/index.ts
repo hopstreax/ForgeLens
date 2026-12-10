@@ -1,7 +1,11 @@
+import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { WorkerEnvSchema, parseEnv } from '@forgelens/config';
+import { REPOSITORY_INGESTION_QUEUE } from '@forgelens/contracts';
+import { createPrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
 import { createHealthServer } from './health.js';
+import { createPrismaOutboxStore, OutboxDispatcher } from './outbox/dispatcher.js';
 import { registerWorkers } from './queues/registry.js';
 
 async function main(): Promise<void> {
@@ -12,6 +16,7 @@ async function main(): Promise<void> {
     env: env.NODE_ENV,
   });
 
+  const prisma = createPrismaClient(env.DATABASE_URL);
   const redis = new Redis(env.REDIS_URL, {
     maxRetriesPerRequest: null,
   });
@@ -24,8 +29,27 @@ async function main(): Promise<void> {
     logger.error({ err }, 'Redis connection error');
   });
 
-  const workers = registerWorkers(redis, logger);
-  const healthServer = createHealthServer(redis, logger);
+  const ingestionQueue = new Queue(REPOSITORY_INGESTION_QUEUE, {
+    connection: redis,
+  });
+
+  const outboxDispatcher = new OutboxDispatcher({
+    store: createPrismaOutboxStore(prisma),
+    queue: ingestionQueue,
+    logger,
+    pollIntervalMs: env.OUTBOX_POLL_INTERVAL_MS,
+    batchSize: env.OUTBOX_BATCH_SIZE,
+  });
+
+  const workers = registerWorkers(redis, prisma, logger, env.WORKER_CONCURRENCY);
+  outboxDispatcher.start();
+
+  const healthServer = createHealthServer(
+    redis,
+    prisma,
+    () => outboxDispatcher.getHealth(),
+    logger,
+  );
 
   await new Promise<void>((resolve) => {
     healthServer.listen(env.WORKER_HEALTH_PORT, () => {
@@ -42,10 +66,13 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down worker');
     try {
+      await outboxDispatcher.stop();
       await Promise.all(workers.map((w) => w.close()));
+      await ingestionQueue.close();
       await new Promise<void>((resolve, reject) => {
         healthServer.close((err) => (err ? reject(err) : resolve()));
       });
+      await prisma.$disconnect();
       await redis.quit();
       logger.info('Worker shut down cleanly');
       process.exit(0);

@@ -1,10 +1,18 @@
 import { Worker, type ConnectionOptions } from 'bullmq';
+import { REPOSITORY_INGESTION_QUEUE } from '@forgelens/contracts';
+import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
+import { processRepositoryIngestion } from '../processors/repository-ingestion.js';
 import { processSystemPing, type SystemPingPayload } from '../processors/system-ping.js';
 
 export const SYSTEM_PING_QUEUE = 'forgelens-system-ping';
 
-export function registerWorkers(connection: ConnectionOptions, logger: Logger): Worker[] {
+export function registerWorkers(
+  connection: ConnectionOptions,
+  prisma: PrismaClient,
+  logger: Logger,
+  concurrency = 1,
+): Worker[] {
   const systemPingWorker = new Worker<SystemPingPayload>(
     SYSTEM_PING_QUEUE,
     async (job) => processSystemPing(job, logger),
@@ -14,13 +22,27 @@ export function registerWorkers(connection: ConnectionOptions, logger: Logger): 
     },
   );
 
-  systemPingWorker.on('failed', (job, err) => {
-    logger.error({ jobId: job?.id, queue: SYSTEM_PING_QUEUE, err }, 'Worker job failed');
-  });
+  const ingestionWorker = new Worker(
+    REPOSITORY_INGESTION_QUEUE,
+    async (job) => processRepositoryIngestion(job, prisma, logger),
+    {
+      connection,
+      concurrency,
+    },
+  );
 
-  systemPingWorker.on('error', (err) => {
-    logger.error({ queue: SYSTEM_PING_QUEUE, err }, 'BullMQ worker error');
-  });
+  for (const [queueName, worker] of [
+    [SYSTEM_PING_QUEUE, systemPingWorker],
+    [REPOSITORY_INGESTION_QUEUE, ingestionWorker],
+  ] as const) {
+    worker.on('failed', (job, err) => {
+      logger.error({ jobId: job?.id, queue: queueName, err: err.message }, 'Worker job failed');
+    });
 
-  return [systemPingWorker];
+    worker.on('error', (err) => {
+      logger.error({ queue: queueName, err: err.message }, 'BullMQ worker error');
+    });
+  }
+
+  return [systemPingWorker, ingestionWorker];
 }

@@ -32,11 +32,19 @@ enum RepositoryStatus {
 enum IngestionStatus {
   PENDING
   QUEUED
+  PROCESSING
   FETCHING
   SNAPSHOTTING
   COMPLETED
   FAILED
   CANCELLED
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  PUBLISHED
+  FAILED
 }
 
 enum IndexingStatus {
@@ -57,9 +65,10 @@ model Repository {
   name          String
   defaultBranch String?              @map("default_branch")
   status        RepositoryStatus     @default(ACTIVE)
-  createdAt     DateTime             @default(now()) @map("created_at")
-  updatedAt     DateTime             @updatedAt @map("updated_at")
+  createdAt     DateTime              @default(now()) @map("created_at")
+  updatedAt     DateTime              @updatedAt @map("updated_at")
   revisions     RepositoryRevision[]
+  ingestions    RepositoryIngestion[]
 
   @@unique([provider, owner, name])
   @@index([status])
@@ -68,28 +77,82 @@ model Repository {
 
 /// Immutable Git commit snapshot belonging to a registered repository.
 model RepositoryRevision {
-  id             String            @id @default(uuid())
-  repositoryId   String            @map("repository_id")
-  repository     Repository        @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  commitSha      String            @map("commit_sha") @db.VarChar(40)
-  requestedRef   String            @map("requested_ref")
-  commitMessage  String?           @map("commit_message")
-  authorName     String?           @map("author_name")
-  authorEmail    String?           @map("author_email")
-  committedAt    DateTime?         @map("committed_at")
-  snapshotStatus IngestionStatus   @default(PENDING) @map("snapshot_status")
-  snapshotError  String?           @map("snapshot_error")
-  attemptCount   Int               @default(0) @map("attempt_count")
-  lastAttemptAt  DateTime?         @map("last_attempt_at")
-  completedAt    DateTime?         @map("completed_at")
-  createdAt      DateTime          @default(now()) @map("created_at")
-  updatedAt      DateTime          @updatedAt @map("updated_at")
+  id             String                @id @default(uuid())
+  repositoryId   String                @map("repository_id")
+  repository     Repository            @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  commitSha      String                @map("commit_sha") @db.VarChar(40)
+  requestedRef   String                @map("requested_ref")
+  commitMessage  String?               @map("commit_message")
+  authorName     String?               @map("author_name")
+  authorEmail    String?               @map("author_email")
+  committedAt    DateTime?             @map("committed_at")
+  snapshotStatus IngestionStatus       @default(PENDING) @map("snapshot_status")
+  snapshotError  String?               @map("snapshot_error")
+  attemptCount   Int                   @default(0) @map("attempt_count")
+  lastAttemptAt  DateTime?             @map("last_attempt_at")
+  completedAt    DateTime?             @map("completed_at")
+  createdAt      DateTime              @default(now()) @map("created_at")
+  updatedAt      DateTime              @updatedAt @map("updated_at")
   indexes        RepositoryIndex[]
+  ingestions     RepositoryIngestion[]
 
   @@unique([repositoryId, commitSha])
   @@index([repositoryId, snapshotStatus])
   @@index([snapshotStatus])
   @@map("repository_revisions")
+}
+
+/// Asynchronous ingestion request/lifecycle for a repository and requested ref.
+/// Separate from RepositoryRevision so mutable branch/tag refs never weaken commit immutability.
+model RepositoryIngestion {
+  id                String              @id @default(uuid())
+  repositoryId      String              @map("repository_id")
+  repository        Repository          @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  revisionId        String?             @map("revision_id")
+  revision          RepositoryRevision? @relation(fields: [revisionId], references: [id], onDelete: SetNull)
+  requestedRef      String              @map("requested_ref")
+  idempotencyKey    String?             @map("idempotency_key")
+  status            IngestionStatus     @default(QUEUED)
+  attemptCount      Int                 @default(0) @map("attempt_count")
+  generation        Int                 @default(1)
+  claimToken        String?             @map("claim_token")
+  leaseExpiresAt    DateTime?           @map("lease_expires_at")
+  errorCode         String?             @map("error_code")
+  errorMessage      String?             @map("error_message")
+  placeholderResult Json?               @map("placeholder_result")
+  startedAt         DateTime?           @map("started_at")
+  completedAt       DateTime?           @map("completed_at")
+  createdAt         DateTime            @default(now()) @map("created_at")
+  updatedAt         DateTime            @updatedAt @map("updated_at")
+
+  @@unique([repositoryId, idempotencyKey])
+  @@index([repositoryId, requestedRef, status])
+  @@index([status, updatedAt])
+  @@map("repository_ingestions")
+}
+
+/// Transactional outbox table for reliable PostgreSQL-to-Redis/BullMQ event publication.
+model OutboxEvent {
+  id            String       @id @default(uuid())
+  eventType     String       @map("event_type")
+  aggregateType String       @map("aggregate_type")
+  aggregateId   String       @map("aggregate_id")
+  payload       Json
+  status        OutboxStatus @default(PENDING)
+  attemptCount  Int          @default(0) @map("attempt_count")
+  availableAt   DateTime     @default(now()) @map("available_at")
+  publishedAt   DateTime?    @map("published_at")
+  claimedAt     DateTime?    @map("claimed_at")
+  claimedBy     String?      @map("claimed_by")
+  claimToken    String?      @map("claim_token")
+  leaseExpiresAt DateTime?   @map("lease_expires_at")
+  lastError     String?      @map("last_error")
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+
+  @@index([status, availableAt, createdAt])
+  @@index([aggregateType, aggregateId])
+  @@map("outbox_events")
 }
 
 /// Deterministic indexing metadata for a specific commit revision and analyzer version.

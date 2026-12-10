@@ -127,6 +127,12 @@ importers:
       '@forgelens/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@forgelens/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@forgelens/database':
+        specifier: workspace:*
+        version: link:../../packages/database
       '@forgelens/logger':
         specifier: workspace:*
         version: link:../../packages/logger

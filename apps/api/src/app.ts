@@ -8,6 +8,7 @@ import {
 import { checkDatabaseHealth, type PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
 import { AppError } from './errors.js';
+import { registerIngestionRoutes } from './modules/ingestions/ingestion.routes.js';
 import { registerRepositoryRoutes } from './modules/repositories/repository.routes.js';
 
 export { AppError };
@@ -101,6 +102,7 @@ export function buildApp(options: BuildAppOptions) {
       });
 
       registerRepositoryRoutes(v1, options.prisma);
+      registerIngestionRoutes(v1, options.prisma, options.logger);
     },
     { prefix: '/api/v1' },
   );
