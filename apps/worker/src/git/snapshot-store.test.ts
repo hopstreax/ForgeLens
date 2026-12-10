@@ -32,7 +32,6 @@ describe('Immutable bare snapshot storage', () => {
   let tmpRoot: string;
   let storageDir: string;
   let bareRemoteUrl: string;
-  let commit1Sha: string;
   let commit2Sha: string;
   const repoId = '11111111-1111-4111-8111-111111111111';
 
@@ -50,11 +49,6 @@ describe('Immutable bare snapshot storage', () => {
     await fs.mkdir(workDir);
 
     await runRawGit(['init', '-b', 'main'], workDir);
-    await fs.writeFile(path.join(workDir, 'index.ts'), 'export const v = 1;\n', 'utf8');
-    await runRawGit(['add', 'index.ts'], workDir);
-    await runRawGit(['commit', '-m', 'Commit 1'], workDir);
-    commit1Sha = await runRawGit(['rev-parse', 'HEAD'], workDir);
-
     await fs.writeFile(path.join(workDir, 'index.ts'), 'export const v = 2;\n', 'utf8');
     await runRawGit(['add', 'index.ts'], workDir);
     await runRawGit(['commit', '-m', 'Commit 2'], workDir);
