@@ -4,35 +4,22 @@ import {
   assertIngestionTransition,
   isTerminalIngestionStatus,
   RepositoryIngestionJobPayloadSchema,
-  type RepositoryIngestionJobPayload,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
-
-export interface IngestionPlaceholderResult {
-  [key: string]: string;
-  mode: 'placeholder';
-  milestone: '1.2B';
-  requestedRef: string;
-  executedAt: string;
-  note: string;
-}
-
-export type PlaceholderExecutor = (
-  payload: RepositoryIngestionJobPayload,
-) => Promise<IngestionPlaceholderResult>;
-
-export const defaultPlaceholderExecutor: PlaceholderExecutor = async (payload) => ({
-  mode: 'placeholder',
-  milestone: '1.2B',
-  requestedRef: payload.requestedRef,
-  executedAt: new Date().toISOString(),
-  note: 'Controlled Milestone 1.2B placeholder execution; no Git clone or fetch performed',
-});
+import { assertSafeGitRemoteUrl, GitExecutionError, type GitExecOptions } from '../git/git-exec.js';
+import { resolveGitRef, type ResolvedGitRef } from '../git/ref-resolver.js';
+import {
+  buildSnapshotStorageKey,
+  ensureImmutableBareSnapshot,
+  type EnsureSnapshotResult,
+} from '../git/snapshot-store.js';
 
 export interface ProcessIngestionOutcome {
   status: 'completed' | 'skipped' | 'failed';
   reason?: string;
+  commitSha?: string;
+  storageKey?: string;
 }
 
 export class ActiveLeaseHeldError extends Error {
@@ -42,21 +29,115 @@ export class ActiveLeaseHeldError extends Error {
   }
 }
 
+export interface IngestionWorkerConfig {
+  snapshotStorageDir: string;
+  gitFetchTimeoutMs: number;
+  gitMaxOutputBytes: number;
+  gitMaxSnapshotBytes: number;
+  leaseMs: number;
+}
+
+export const DEFAULT_INGESTION_WORKER_CONFIG: IngestionWorkerConfig = {
+  snapshotStorageDir: './data/snapshots',
+  gitFetchTimeoutMs: 30_000,
+  gitMaxOutputBytes: 2_097_152,
+  gitMaxSnapshotBytes: 268_435_456,
+  leaseMs: 60_000,
+};
+
+export interface IngestionExecutionDeps {
+  resolveRef?: (
+    remoteUrl: string,
+    requestedRef: string,
+    execOptions: GitExecOptions,
+  ) => Promise<ResolvedGitRef>;
+  ensureSnapshot?: (options: {
+    storageDir: string;
+    repositoryId: string;
+    remoteUrl: string;
+    commitSha: string;
+    resolvedRef: string;
+    execOptions: GitExecOptions;
+    maxSnapshotBytes: number;
+    existingVerifiedInDb: boolean;
+  }) => Promise<EnsureSnapshotResult>;
+  assertSafeRemote?: (remoteUrl: string) => Promise<void>;
+}
+
 export interface ProcessIngestionOptions {
   leaseMs?: number;
   now?: Date;
+  config?: Partial<IngestionWorkerConfig>;
+  allowLocalFileForTesting?: boolean;
+  deps?: IngestionExecutionDeps;
+}
+
+function isPrismaUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'P2002'
+  );
+}
+
+function sanitizeErrorMessage(raw: string, storageDir: string): string {
+  return raw.replaceAll(storageDir, '<snapshot-root>').slice(0, 500);
+}
+
+async function findOrCreateRevision(
+  prisma: PrismaClient,
+  input: { repositoryId: string; commitSha: string; requestedRef: string },
+) {
+  const existing = await prisma.repositoryRevision.findUnique({
+    where: {
+      repositoryId_commitSha: {
+        repositoryId: input.repositoryId,
+        commitSha: input.commitSha,
+      },
+    },
+  });
+  if (existing) {
+    return existing;
+  }
+
+  try {
+    return await prisma.repositoryRevision.create({
+      data: {
+        repositoryId: input.repositoryId,
+        commitSha: input.commitSha,
+        requestedRef: input.requestedRef,
+        snapshotStatus: 'FETCHING',
+      },
+    });
+  } catch (err) {
+    if (isPrismaUniqueConstraintError(err)) {
+      const raced = await prisma.repositoryRevision.findUnique({
+        where: {
+          repositoryId_commitSha: {
+            repositoryId: input.repositoryId,
+            commitSha: input.commitSha,
+          },
+        },
+      });
+      if (raced) return raced;
+    }
+    throw err;
+  }
 }
 
 /**
- * Processes a BullMQ repository-ingestion job using authoritative PostgreSQL
- * state, generation checks (stale-job protection), lease-based crash recovery,
- * and atomic compare-and-set transitions with claimToken fencing.
+ * Processes a BullMQ repository-ingestion job:
+ * 1. Claims QUEUED or expired PROCESSING row with claimToken & PostgreSQL NOW() lease.
+ * 2. Resolves exact ref to immutable 40-char commit SHA (stage: RESOLVING_REF).
+ * 3. Finds/creates RepositoryRevision and fetches immutable bare snapshot (stage: FETCHING).
+ * 4. Verifies snapshot integrity & persists VERIFIED metadata (stage: VERIFYING_SNAPSHOT).
+ * 5. Marks RepositoryIngestion COMPLETED only after verified snapshot persistence.
  */
 export async function processRepositoryIngestion(
   job: Job<unknown>,
   prisma: PrismaClient,
   logger: Logger,
-  executePlaceholder: PlaceholderExecutor = defaultPlaceholderExecutor,
   options: ProcessIngestionOptions = {},
 ): Promise<ProcessIngestionOutcome> {
   const parsed = RepositoryIngestionJobPayloadSchema.safeParse(job.data);
@@ -68,8 +149,13 @@ export async function processRepositoryIngestion(
     throw new UnrecoverableError('Invalid repository-ingestion job payload');
   }
 
+  const config: IngestionWorkerConfig = {
+    ...DEFAULT_INGESTION_WORKER_CONFIG,
+    ...options.config,
+  };
   const payload = parsed.data;
-  const leaseMs = options.leaseMs ?? 60_000;
+  const leaseMs = options.leaseMs ?? config.leaseMs;
+
   let now = options.now;
   if (!now) {
     if (typeof (prisma as { $queryRaw?: unknown }).$queryRaw === 'function') {
@@ -79,6 +165,7 @@ export async function processRepositoryIngestion(
       now = new Date();
     }
   }
+
   const claimToken = randomUUID();
   const leaseExpiresAt = new Date(now.getTime() + leaseMs);
 
@@ -118,7 +205,6 @@ export async function processRepositoryIngestion(
 
   assertIngestionTransition('QUEUED', 'PROCESSING');
 
-  // Claim either a QUEUED row or a PROCESSING row whose worker lease expired (crash recovery)
   const claimed = await prisma.repositoryIngestion.updateMany({
     where: {
       id: payload.ingestionId,
@@ -133,6 +219,7 @@ export async function processRepositoryIngestion(
     },
     data: {
       status: 'PROCESSING',
+      executionStage: 'RESOLVING_REF',
       claimToken,
       leaseExpiresAt,
       attemptCount: { increment: 1 },
@@ -157,8 +244,150 @@ export async function processRepositoryIngestion(
     return { status: 'skipped', reason: 'concurrent_claim' };
   }
 
+  let activeRevisionId: string | null = null;
+  let activeStorageKey: string | null = null;
+
   try {
-    const placeholderResult = await executePlaceholder(payload);
+    const repository = await prisma.repository.findUnique({
+      where: { id: payload.repositoryId },
+    });
+    if (!repository) {
+      throw new GitExecutionError(
+        'REPOSITORY_NOT_FOUND',
+        `Repository ${payload.repositoryId} was not found`,
+        false,
+      );
+    }
+    if (repository.provider !== 'GITHUB') {
+      throw new GitExecutionError(
+        'UNSUPPORTED_PROVIDER',
+        `Unsupported repository provider: ${repository.provider}`,
+        false,
+      );
+    }
+    if (repository.status !== 'ACTIVE') {
+      throw new GitExecutionError(
+        'REPOSITORY_INACTIVE',
+        `Repository ${repository.id} is not active (${repository.status})`,
+        false,
+      );
+    }
+
+    const assertRemote = options.deps?.assertSafeRemote ?? assertSafeGitRemoteUrl;
+    if (!options.allowLocalFileForTesting) {
+      await assertRemote(repository.canonicalUrl);
+    }
+
+    const execOptions: GitExecOptions = {
+      timeoutMs: config.gitFetchTimeoutMs,
+      maxOutputBytes: config.gitMaxOutputBytes,
+      ...(options.allowLocalFileForTesting !== undefined
+        ? { allowLocalFileForTesting: options.allowLocalFileForTesting }
+        : {}),
+    };
+
+    // Stage 1: Resolve requested ref to immutable commit SHA
+    const resolveRefFn = options.deps?.resolveRef ?? resolveGitRef;
+    const resolved = await resolveRefFn(repository.canonicalUrl, payload.requestedRef, execOptions);
+
+    const revision = await findOrCreateRevision(prisma, {
+      repositoryId: repository.id,
+      commitSha: resolved.commitSha,
+      requestedRef: payload.requestedRef,
+    });
+    activeRevisionId = revision.id;
+
+    // Advance execution stage to FETCHING (fenced by claimToken & generation)
+    const stageFetch = await prisma.repositoryIngestion.updateMany({
+      where: {
+        id: payload.ingestionId,
+        status: 'PROCESSING',
+        generation: payload.generation,
+        claimToken,
+      },
+      data: {
+        revisionId: revision.id,
+        executionStage: 'FETCHING',
+      },
+    });
+    if (stageFetch.count === 0) {
+      logger.warn(logCtx, 'Ingestion lease lost before FETCHING stage');
+      return { status: 'skipped', reason: 'lease_lost' };
+    }
+
+    // Stage 2: Fetch or reuse immutable bare snapshot
+    const storageKey = buildSnapshotStorageKey(repository.id, resolved.commitSha);
+    activeStorageKey = storageKey;
+
+    const existingSnapshot = await prisma.repositorySnapshot.findUnique({
+      where: { revisionId: revision.id },
+    });
+    const existingVerifiedInDb = existingSnapshot?.status === 'VERIFIED';
+
+    if (!existingSnapshot) {
+      try {
+        await prisma.repositorySnapshot.create({
+          data: {
+            revisionId: revision.id,
+            status: 'FETCHING',
+            storageKey,
+            objectFormat: 'sha1',
+          },
+        });
+      } catch (err) {
+        if (!isPrismaUniqueConstraintError(err)) throw err;
+      }
+    }
+
+    const ensureSnapshotFn = options.deps?.ensureSnapshot ?? ensureImmutableBareSnapshot;
+    const snapshotResult = await ensureSnapshotFn({
+      storageDir: config.snapshotStorageDir,
+      repositoryId: repository.id,
+      remoteUrl: repository.canonicalUrl,
+      commitSha: resolved.commitSha,
+      resolvedRef: resolved.resolvedRef,
+      execOptions,
+      maxSnapshotBytes: config.gitMaxSnapshotBytes,
+      existingVerifiedInDb,
+    });
+
+    // Stage 3: Verify & persist snapshot + revision + ingestion completion
+    const stageVerify = await prisma.repositoryIngestion.updateMany({
+      where: {
+        id: payload.ingestionId,
+        status: 'PROCESSING',
+        generation: payload.generation,
+        claimToken,
+      },
+      data: {
+        executionStage: 'VERIFYING_SNAPSHOT',
+      },
+    });
+    if (stageVerify.count === 0) {
+      logger.warn(logCtx, 'Ingestion lease lost before VERIFYING_SNAPSHOT stage');
+      return { status: 'skipped', reason: 'lease_lost' };
+    }
+
+    await prisma.repositorySnapshot.update({
+      where: { revisionId: revision.id },
+      data: {
+        status: 'VERIFIED',
+        storageKey: snapshotResult.storageKey,
+        objectFormat: snapshotResult.objectFormat,
+        verifiedAt: new Date(),
+        errorCode: null,
+        errorMessage: null,
+      },
+    });
+
+    await prisma.repositoryRevision.update({
+      where: { id: revision.id },
+      data: {
+        snapshotStatus: 'COMPLETED',
+        snapshotError: null,
+        completedAt: new Date(),
+      },
+    });
 
     assertIngestionTransition('PROCESSING', 'COMPLETED');
     const completed = await prisma.repositoryIngestion.updateMany({
@@ -170,12 +399,12 @@ export async function processRepositoryIngestion(
       },
       data: {
         status: 'COMPLETED',
+        executionStage: null,
         claimToken: null,
         leaseExpiresAt: null,
         completedAt: new Date(),
         errorCode: null,
         errorMessage: null,
-        placeholderResult,
       },
     });
 
@@ -184,13 +413,30 @@ export async function processRepositoryIngestion(
       return { status: 'skipped', reason: 'lease_lost' };
     }
 
-    logger.info(logCtx, 'Completed placeholder repository ingestion');
-    return { status: 'completed' };
+    logger.info(
+      {
+        ...logCtx,
+        commitSha: resolved.commitSha,
+        storageKey: snapshotResult.storageKey,
+        reusedSnapshot: snapshotResult.reused,
+      },
+      'Completed commit-pinned repository snapshot ingestion',
+    );
+    return {
+      status: 'completed',
+      commitSha: resolved.commitSha,
+      storageKey: snapshotResult.storageKey,
+    };
   } catch (err) {
-    const message = (err instanceof Error ? err.message : 'Unknown ingestion error').slice(0, 500);
+    const rawMessage = err instanceof Error ? err.message : 'Unknown ingestion error';
+    const message = sanitizeErrorMessage(rawMessage, config.snapshotStorageDir);
+    const errorCode = err instanceof GitExecutionError ? err.code : 'INGESTION_PROCESSING_ERROR';
+    const isNonRetryable =
+      err instanceof UnrecoverableError || (err instanceof GitExecutionError && !err.retryable);
+
     const maxAttempts = job.opts?.attempts ?? 1;
     const currentAttempt = (job.attemptsMade ?? 0) + 1;
-    const isFinalAttempt = err instanceof UnrecoverableError || currentAttempt >= maxAttempts;
+    const isFinalAttempt = isNonRetryable || currentAttempt >= maxAttempts;
 
     const nextStatus = isFinalAttempt ? 'FAILED' : 'QUEUED';
     assertIngestionTransition('PROCESSING', nextStatus);
@@ -204,19 +450,38 @@ export async function processRepositoryIngestion(
       },
       data: {
         status: nextStatus,
+        executionStage: null,
         claimToken: null,
         leaseExpiresAt: null,
-        errorCode: 'INGESTION_PROCESSING_ERROR',
+        errorCode,
         errorMessage: message,
       },
     });
 
+    if (isFinalAttempt && activeRevisionId && activeStorageKey) {
+      await prisma.repositorySnapshot.updateMany({
+        where: {
+          revisionId: activeRevisionId,
+          status: { not: 'VERIFIED' },
+        },
+        data: {
+          status: 'FAILED',
+          errorCode,
+          errorMessage: message,
+        },
+      });
+    }
+
     logger.error(
-      { ...logCtx, currentAttempt, maxAttempts, isFinalAttempt, err: message },
+      { ...logCtx, errorCode, currentAttempt, maxAttempts, isFinalAttempt, err: message },
       isFinalAttempt
-        ? 'Repository ingestion exhausted retries and transitioned to FAILED'
+        ? 'Repository ingestion failed terminally'
         : 'Repository ingestion failed transiently; returned to QUEUED for BullMQ retry',
     );
+
+    if (isNonRetryable && !(err instanceof UnrecoverableError)) {
+      throw new UnrecoverableError(message);
+    }
     throw err;
   }
 }

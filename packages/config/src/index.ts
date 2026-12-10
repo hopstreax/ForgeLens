@@ -25,6 +25,11 @@ export const WorkerEnvSchema = z.object({
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(1000),
   OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(50).default(10),
   RECOVERY_POLL_INTERVAL_MS: z.coerce.number().int().min(200).max(60000).default(5000),
+  WORKER_LEASE_MS: z.coerce.number().int().min(5000).max(600000).default(60000),
+  SNAPSHOT_STORAGE_DIR: z.string().min(1).default('./data/snapshots'),
+  GIT_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
+  GIT_MAX_OUTPUT_BYTES: z.coerce.number().int().min(4096).max(52428800).default(2097152),
+  GIT_MAX_SNAPSHOT_BYTES: z.coerce.number().int().min(1048576).max(2147483648).default(268435456),
 });
 export type WorkerEnv = z.infer<typeof WorkerEnvSchema>;
 

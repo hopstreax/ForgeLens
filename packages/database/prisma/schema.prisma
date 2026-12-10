@@ -40,6 +40,19 @@ enum IngestionStatus {
   CANCELLED
 }
 
+enum IngestionExecutionStage {
+  RESOLVING_REF
+  FETCHING
+  VERIFYING_SNAPSHOT
+}
+
+enum SnapshotStatus {
+  PENDING
+  FETCHING
+  VERIFIED
+  FAILED
+}
+
 enum OutboxStatus {
   PENDING
   PROCESSING
@@ -93,6 +106,7 @@ model RepositoryRevision {
   completedAt    DateTime?             @map("completed_at")
   createdAt      DateTime              @default(now()) @map("created_at")
   updatedAt      DateTime              @updatedAt @map("updated_at")
+  snapshot       RepositorySnapshot?
   indexes        RepositoryIndex[]
   ingestions     RepositoryIngestion[]
 
@@ -112,8 +126,9 @@ model RepositoryIngestion {
   revision          RepositoryRevision? @relation(fields: [revisionId], references: [id], onDelete: SetNull)
   requestedRef      String              @map("requested_ref")
   idempotencyKey    String?             @map("idempotency_key")
-  status            IngestionStatus     @default(QUEUED)
-  attemptCount      Int                 @default(0) @map("attempt_count")
+  status            IngestionStatus          @default(QUEUED)
+  executionStage    IngestionExecutionStage? @map("execution_stage")
+  attemptCount      Int                      @default(0) @map("attempt_count")
   generation        Int                 @default(1)
   claimToken        String?             @map("claim_token")
   leaseExpiresAt    DateTime?           @map("lease_expires_at")
@@ -173,4 +188,22 @@ model RepositoryIndex {
   @@unique([revisionId, analyzerVersion])
   @@index([revisionId, status])
   @@map("repository_indexes")
+}
+
+/// Immutable bare Git snapshot metadata anchored to a RepositoryRevision.
+model RepositorySnapshot {
+  id           String             @id @default(uuid())
+  revisionId   String             @unique @map("revision_id")
+  revision     RepositoryRevision @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  status       SnapshotStatus     @default(PENDING)
+  storageKey   String             @unique @map("storage_key")
+  objectFormat String             @default("sha1") @map("object_format")
+  verifiedAt   DateTime?          @map("verified_at")
+  errorCode    String?            @map("error_code")
+  errorMessage String?            @map("error_message")
+  createdAt    DateTime           @default(now()) @map("created_at")
+  updatedAt    DateTime           @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@map("repository_snapshots")
 }

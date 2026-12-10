@@ -2,6 +2,7 @@ import {
   ACTIVE_INGESTION_STATUSES,
   assertIngestionTransition,
   canRetryIngestion,
+  type IngestionExecutionStage,
   type IngestionStatus,
   OUTBOX_EVENT_INGESTION_REQUESTED,
   OutboxIngestionRequestedPayloadSchema,
@@ -20,6 +21,7 @@ export interface RepositoryIngestionRecord {
   requestedRef: string;
   idempotencyKey: string | null;
   status: IngestionStatus;
+  executionStage?: IngestionExecutionStage | null;
   attemptCount: number;
   generation: number;
   errorCode: string | null;
@@ -53,6 +55,7 @@ export function toIngestionDto(record: RepositoryIngestionRecord): RepositoryIng
     requestedRef: record.requestedRef,
     idempotencyKey: record.idempotencyKey,
     status: record.status,
+    executionStage: record.executionStage ?? null,
     attemptCount: record.attemptCount,
     generation: record.generation,
     errorCode: record.errorCode,

@@ -35,6 +35,7 @@ export async function recoverExpiredIngestions(
       UPDATE repository_ingestions
       SET
         status = 'QUEUED',
+        execution_stage = NULL,
         claim_token = NULL,
         lease_expires_at = NULL,
         generation = generation + 1,

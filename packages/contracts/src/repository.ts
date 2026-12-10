@@ -42,6 +42,16 @@ export const IngestionStatusSchema = z.enum([
 ]);
 export type IngestionStatus = z.infer<typeof IngestionStatusSchema>;
 
+export const IngestionExecutionStageSchema = z.enum([
+  'RESOLVING_REF',
+  'FETCHING',
+  'VERIFYING_SNAPSHOT',
+]);
+export type IngestionExecutionStage = z.infer<typeof IngestionExecutionStageSchema>;
+
+export const SnapshotStatusSchema = z.enum(['PENDING', 'FETCHING', 'VERIFIED', 'FAILED']);
+export type SnapshotStatus = z.infer<typeof SnapshotStatusSchema>;
+
 export const IndexingStatusSchema = z.enum([
   'PENDING',
   'QUEUED',
@@ -242,6 +252,7 @@ export const RepositoryIngestionDtoSchema = z.object({
   requestedRef: z.string().min(1),
   idempotencyKey: z.string().nullable(),
   status: IngestionStatusSchema,
+  executionStage: IngestionExecutionStageSchema.nullable(),
   attemptCount: z.number().int().nonnegative(),
   generation: z.number().int().positive(),
   errorCode: z.string().nullable(),
@@ -252,6 +263,20 @@ export const RepositoryIngestionDtoSchema = z.object({
   updatedAt: z.string().datetime(),
 });
 export type RepositoryIngestionDto = z.infer<typeof RepositoryIngestionDtoSchema>;
+
+export const RepositorySnapshotDtoSchema = z.object({
+  id: z.string().uuid(),
+  revisionId: z.string().uuid(),
+  status: SnapshotStatusSchema,
+  storageKey: z.string().min(1),
+  objectFormat: z.string().min(1),
+  verifiedAt: z.string().datetime().nullable(),
+  errorCode: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type RepositorySnapshotDto = z.infer<typeof RepositorySnapshotDtoSchema>;
 
 export const RepositoryIngestionResponseSchema = z.object({
   contractVersion: z.literal(REPOSITORY_CONTRACT_VERSION),

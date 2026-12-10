@@ -42,7 +42,13 @@ async function main(): Promise<void> {
     batchSize: env.OUTBOX_BATCH_SIZE,
   });
 
-  const workers = registerWorkers(redis, prisma, logger, env.WORKER_CONCURRENCY);
+  const workers = registerWorkers(redis, prisma, logger, env.WORKER_CONCURRENCY, {
+    snapshotStorageDir: env.SNAPSHOT_STORAGE_DIR,
+    gitFetchTimeoutMs: env.GIT_FETCH_TIMEOUT_MS,
+    gitMaxOutputBytes: env.GIT_MAX_OUTPUT_BYTES,
+    gitMaxSnapshotBytes: env.GIT_MAX_SNAPSHOT_BYTES,
+    leaseMs: env.WORKER_LEASE_MS,
+  });
   outboxDispatcher.start();
 
   const leaseRecoverySweeper = new LeaseRecoverySweeper({

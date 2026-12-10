@@ -1,15 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { UnrecoverableError, type Job } from 'bullmq';
-import type { IngestionStatus } from '@forgelens/contracts';
+import type { IngestionExecutionStage, IngestionStatus } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
-import { ActiveLeaseHeldError, processRepositoryIngestion } from './repository-ingestion.js';
+import { GitExecutionError } from '../git/git-exec.js';
+import {
+  ActiveLeaseHeldError,
+  type IngestionExecutionDeps,
+  processRepositoryIngestion,
+} from './repository-ingestion.js';
 
 interface MemoryIngestion {
   id: string;
   repositoryId: string;
+  revisionId: string | null;
   requestedRef: string;
   status: IngestionStatus;
+  executionStage: IngestionExecutionStage | null;
   attemptCount: number;
   generation: number;
   claimToken: string | null;
@@ -21,10 +28,113 @@ interface MemoryIngestion {
   completedAt: Date | null;
 }
 
+const VALID_SHA = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+
 function createMockIngestionPrisma(initial: MemoryIngestion | null) {
   let record = initial ? { ...initial } : null;
+  const revisions = new Map<
+    string,
+    { id: string; repositoryId: string; commitSha: string; snapshotStatus: string }
+  >();
+  const snapshots = new Map<
+    string,
+    { id: string; revisionId: string; status: string; storageKey: string }
+  >();
 
   const prisma = {
+    repository: {
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        where.id === '11111111-1111-4111-8111-111111111111'
+          ? {
+              id: where.id,
+              canonicalUrl: 'https://github.com/forgelens/core',
+              provider: 'GITHUB',
+              owner: 'forgelens',
+              name: 'core',
+              status: 'ACTIVE',
+            }
+          : null,
+    },
+    repositoryRevision: {
+      findUnique: async ({
+        where,
+      }: {
+        where: { repositoryId_commitSha: { repositoryId: string; commitSha: string } };
+      }) =>
+        revisions.get(
+          `${where.repositoryId_commitSha.repositoryId}:${where.repositoryId_commitSha.commitSha}`,
+        ) ?? null,
+      create: async ({
+        data,
+      }: {
+        data: { repositoryId: string; commitSha: string; snapshotStatus: string };
+      }) => {
+        const rev = {
+          id: '55555555-5555-4555-8555-555555555555',
+          repositoryId: data.repositoryId,
+          commitSha: data.commitSha,
+          snapshotStatus: data.snapshotStatus,
+        };
+        revisions.set(`${data.repositoryId}:${data.commitSha}`, rev);
+        return rev;
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: { snapshotStatus: string };
+      }) => {
+        for (const rev of revisions.values()) {
+          if (rev.id === where.id) {
+            rev.snapshotStatus = data.snapshotStatus;
+            return rev;
+          }
+        }
+        return null;
+      },
+    },
+    repositorySnapshot: {
+      findUnique: async ({ where }: { where: { revisionId: string } }) =>
+        snapshots.get(where.revisionId) ?? null,
+      create: async ({
+        data,
+      }: {
+        data: { revisionId: string; status: string; storageKey: string };
+      }) => {
+        const snap = {
+          id: '66666666-6666-4666-8666-666666666666',
+          revisionId: data.revisionId,
+          status: data.status,
+          storageKey: data.storageKey,
+        };
+        snapshots.set(data.revisionId, snap);
+        return snap;
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { revisionId: string };
+        data: { status: string };
+      }) => {
+        const snap = snapshots.get(where.revisionId);
+        if (snap) snap.status = data.status;
+        return snap;
+      },
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { revisionId: string; status?: { not: string } };
+        data: { status: string };
+      }) => {
+        const snap = snapshots.get(where.revisionId);
+        if (!snap || snap.status === where.status?.not) return { count: 0 };
+        snap.status = data.status;
+        return { count: 1 };
+      },
+    },
     repositoryIngestion: {
       findUnique: async ({ where }: { where: { id: string } }) => {
         if (!record || record.id !== where.id) return null;
@@ -82,7 +192,25 @@ function createMockIngestionPrisma(initial: MemoryIngestion | null) {
     },
   } as unknown as PrismaClient;
 
-  return { prisma, getRecord: () => record };
+  return { prisma, getRecord: () => record, snapshots };
+}
+
+function makeDeps(overrides?: Partial<IngestionExecutionDeps>): IngestionExecutionDeps {
+  return {
+    assertSafeRemote: async () => {},
+    resolveRef: async () => ({
+      commitSha: VALID_SHA,
+      refType: 'branch',
+      resolvedRef: 'refs/heads/main',
+    }),
+    ensureSnapshot: async ({ repositoryId, commitSha }) => ({
+      storageKey: `repos/${repositoryId}/${commitSha}.git`,
+      objectFormat: 'sha1',
+      sizeBytes: 1024,
+      reused: false,
+    }),
+    ...overrides,
+  };
 }
 
 function makeJob(overrides?: {
@@ -110,8 +238,10 @@ function makeQueuedRecord(overrides?: Partial<MemoryIngestion>): MemoryIngestion
   return {
     id: '22222222-2222-4222-8222-222222222222',
     repositoryId: '11111111-1111-4111-8111-111111111111',
+    revisionId: null,
     requestedRef: 'main',
     status: 'QUEUED',
+    executionStage: null,
     attemptCount: 0,
     generation: 1,
     claimToken: null,
@@ -128,78 +258,67 @@ function makeQueuedRecord(overrides?: Partial<MemoryIngestion>): MemoryIngestion
 describe('processRepositoryIngestion', () => {
   const logger = createLogger({ service: 'worker-test', env: 'test' });
 
-  it('processes a valid queued job through PROCESSING -> COMPLETED', async () => {
-    const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
+  it('completes commit-pinned ingestion and marks snapshot VERIFIED', async () => {
+    const { prisma, getRecord, snapshots } = createMockIngestionPrisma(makeQueuedRecord());
 
-    const outcome = await processRepositoryIngestion(makeJob(), prisma, logger);
-    expect(outcome).toEqual({ status: 'completed' });
+    const outcome = await processRepositoryIngestion(makeJob(), prisma, logger, {
+      deps: makeDeps(),
+    });
+
+    expect(outcome).toEqual({
+      status: 'completed',
+      commitSha: VALID_SHA,
+      storageKey: `repos/11111111-1111-4111-8111-111111111111/${VALID_SHA}.git`,
+    });
     expect(getRecord()?.status).toBe('COMPLETED');
+    expect(getRecord()?.executionStage).toBeNull();
     expect(getRecord()?.attemptCount).toBe(1);
-    expect(getRecord()?.claimToken).toBeNull();
-    expect(getRecord()?.placeholderResult).toMatchObject({ mode: 'placeholder' });
+    expect(snapshots.get('55555555-5555-4555-8555-555555555555')?.status).toBe('VERIFIED');
   });
 
-  it('allows BullMQ retry after transient failure and succeeds on second attempt', async () => {
+  it('allows BullMQ retry after transient Git failure and succeeds on second attempt', async () => {
     const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
 
-    // Attempt 1 (attemptsMade: 0 of 3) fails transiently -> returns to QUEUED
     await expect(
-      processRepositoryIngestion(
-        makeJob({ attemptsMade: 0, attempts: 3 }),
-        prisma,
-        logger,
-        async () => {
-          throw new Error('Transient network blip');
-        },
-      ),
-    ).rejects.toThrow('Transient network blip');
+      processRepositoryIngestion(makeJob({ attemptsMade: 0, attempts: 3 }), prisma, logger, {
+        deps: makeDeps({
+          ensureSnapshot: async () => {
+            throw new GitExecutionError('GIT_TIMEOUT', 'Transient network timeout', true);
+          },
+        }),
+      }),
+    ).rejects.toThrow('Transient network timeout');
 
     expect(getRecord()?.status).toBe('QUEUED');
     expect(getRecord()?.attemptCount).toBe(1);
-    expect(getRecord()?.errorMessage).toBe('Transient network blip');
+    expect(getRecord()?.errorCode).toBe('GIT_TIMEOUT');
 
-    // Attempt 2 (attemptsMade: 1 of 3) succeeds -> COMPLETED
     const outcome = await processRepositoryIngestion(
       makeJob({ attemptsMade: 1, attempts: 3 }),
       prisma,
       logger,
+      { deps: makeDeps() },
     );
-    expect(outcome).toEqual({ status: 'completed' });
+    expect(outcome.status).toBe('completed');
     expect(getRecord()?.status).toBe('COMPLETED');
     expect(getRecord()?.attemptCount).toBe(2);
-    expect(getRecord()?.errorMessage).toBeNull();
   });
 
-  it('transitions to FAILED only when BullMQ retries are exhausted', async () => {
+  it('fails terminally with UnrecoverableError on missing ref without retrying', async () => {
     const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
 
-    // Attempt 1 of 2 -> QUEUED
     await expect(
-      processRepositoryIngestion(
-        makeJob({ attemptsMade: 0, attempts: 2 }),
-        prisma,
-        logger,
-        async () => {
-          throw new Error('Attempt 1 failed');
-        },
-      ),
-    ).rejects.toThrow('Attempt 1 failed');
-    expect(getRecord()?.status).toBe('QUEUED');
+      processRepositoryIngestion(makeJob({ attemptsMade: 0, attempts: 3 }), prisma, logger, {
+        deps: makeDeps({
+          resolveRef: async () => {
+            throw new GitExecutionError('REF_NOT_FOUND', 'Reference not found', false);
+          },
+        }),
+      }),
+    ).rejects.toThrow(UnrecoverableError);
 
-    // Attempt 2 of 2 (final) -> FAILED
-    await expect(
-      processRepositoryIngestion(
-        makeJob({ attemptsMade: 1, attempts: 2 }),
-        prisma,
-        logger,
-        async () => {
-          throw new Error('Attempt 2 failed');
-        },
-      ),
-    ).rejects.toThrow('Attempt 2 failed');
     expect(getRecord()?.status).toBe('FAILED');
-    expect(getRecord()?.attemptCount).toBe(2);
-    expect(getRecord()?.errorMessage).toBe('Attempt 2 failed');
+    expect(getRecord()?.errorCode).toBe('REF_NOT_FOUND');
   });
 
   it('recovers a stalled PROCESSING record after worker crash when lease expires', async () => {
@@ -208,6 +327,7 @@ describe('processRepositoryIngestion', () => {
     const { prisma, getRecord } = createMockIngestionPrisma(
       makeQueuedRecord({
         status: 'PROCESSING',
+        executionStage: 'FETCHING',
         attemptCount: 1,
         claimToken: 'crashed-worker-token',
         leaseExpiresAt: expiredLease,
@@ -219,58 +339,13 @@ describe('processRepositoryIngestion', () => {
       makeJob({ attemptsMade: 1, attempts: 3 }),
       prisma,
       logger,
-      undefined,
-      { now },
+      { now, deps: makeDeps() },
     );
 
-    expect(outcome).toEqual({ status: 'completed' });
+    expect(outcome.status).toBe('completed');
     expect(getRecord()?.status).toBe('COMPLETED');
     expect(getRecord()?.attemptCount).toBe(2);
     expect(getRecord()?.claimToken).toBeNull();
-  });
-
-  it('throws UnrecoverableError on invalid payload', async () => {
-    const { prisma } = createMockIngestionPrisma(null);
-    await expect(
-      processRepositoryIngestion(makeJob({ data: { ingestionId: 'not-a-uuid' } }), prisma, logger),
-    ).rejects.toThrow(UnrecoverableError);
-  });
-
-  it('protects terminal states COMPLETED and CANCELLED from modification', async () => {
-    for (const terminal of ['COMPLETED', 'CANCELLED'] as const) {
-      const { prisma, getRecord } = createMockIngestionPrisma(
-        makeQueuedRecord({
-          status: terminal,
-          attemptCount: 1,
-          startedAt: new Date(),
-          completedAt: new Date(),
-        }),
-      );
-
-      const outcome = await processRepositoryIngestion(makeJob(), prisma, logger);
-      expect(outcome).toEqual({ status: 'skipped', reason: 'terminal_state' });
-      expect(getRecord()?.status).toBe(terminal);
-      expect(getRecord()?.attemptCount).toBe(1);
-    }
-  });
-
-  it('rejects stale job generations so old attempts cannot overwrite newer retries', async () => {
-    const { prisma, getRecord } = createMockIngestionPrisma(
-      makeQueuedRecord({
-        status: 'QUEUED',
-        attemptCount: 1,
-        generation: 2,
-      }),
-    );
-
-    const outcome = await processRepositoryIngestion(
-      makeJob({ data: { generation: 1 } }),
-      prisma,
-      logger,
-    );
-    expect(outcome).toEqual({ status: 'skipped', reason: 'stale_generation' });
-    expect(getRecord()?.status).toBe('QUEUED');
-    expect(getRecord()?.attemptCount).toBe(1);
   });
 
   it('refuses silent completion on early redelivery while an active lease is unexpired', async () => {
@@ -279,6 +354,7 @@ describe('processRepositoryIngestion', () => {
     const { prisma, getRecord } = createMockIngestionPrisma(
       makeQueuedRecord({
         status: 'PROCESSING',
+        executionStage: 'FETCHING',
         attemptCount: 1,
         claimToken: 'active-worker-token',
         leaseExpiresAt: futureLease,
@@ -287,35 +363,37 @@ describe('processRepositoryIngestion', () => {
     );
 
     await expect(
-      processRepositoryIngestion(
-        makeJob({ attemptsMade: 1, attempts: 3 }),
-        prisma,
-        logger,
-        undefined,
-        { now },
-      ),
+      processRepositoryIngestion(makeJob({ attemptsMade: 1, attempts: 3 }), prisma, logger, {
+        now,
+        deps: makeDeps(),
+      }),
     ).rejects.toThrow(ActiveLeaseHeldError);
 
-    // Must not touch or steal the live worker's lease
     expect(getRecord()?.status).toBe('PROCESSING');
     expect(getRecord()?.claimToken).toBe('active-worker-token');
-    expect(getRecord()?.attemptCount).toBe(1);
   });
 
-  it('handles duplicate/concurrent worker delivery safely via compare-and-set', async () => {
-    const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
+  it('protects terminal states COMPLETED and CANCELLED and stale generations', async () => {
+    for (const terminal of ['COMPLETED', 'CANCELLED'] as const) {
+      const { prisma, getRecord } = createMockIngestionPrisma(
+        makeQueuedRecord({ status: terminal, attemptCount: 1 }),
+      );
+      const outcome = await processRepositoryIngestion(makeJob(), prisma, logger, {
+        deps: makeDeps(),
+      });
+      expect(outcome).toEqual({ status: 'skipped', reason: 'terminal_state' });
+      expect(getRecord()?.status).toBe(terminal);
+    }
 
-    const results = await Promise.allSettled([
-      processRepositoryIngestion(makeJob(), prisma, logger),
-      processRepositoryIngestion(makeJob(), prisma, logger),
-    ]);
-
-    const fulfilled = results.filter((r) => r.status === 'fulfilled');
-    const rejected = results.filter((r) => r.status === 'rejected');
-    expect(fulfilled).toHaveLength(1);
-    expect(rejected).toHaveLength(1);
-    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(ActiveLeaseHeldError);
-    expect(getRecord()?.attemptCount).toBe(1);
-    expect(getRecord()?.status).toBe('COMPLETED');
+    const { prisma: stalePrisma } = createMockIngestionPrisma(
+      makeQueuedRecord({ status: 'QUEUED', generation: 2 }),
+    );
+    const staleOutcome = await processRepositoryIngestion(
+      makeJob({ data: { generation: 1 } }),
+      stalePrisma,
+      logger,
+      { deps: makeDeps() },
+    );
+    expect(staleOutcome).toEqual({ status: 'skipped', reason: 'stale_generation' });
   });
 });

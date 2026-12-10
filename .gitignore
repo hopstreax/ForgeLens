@@ -32,6 +32,9 @@ test-results/
 logs/
 *.log
 
+# Local Snapshot Storage
+data/
+
 # OS & Editor
 .DS_Store
 Thumbs.db

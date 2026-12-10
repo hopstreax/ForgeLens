@@ -2,7 +2,11 @@ import { Worker, type ConnectionOptions } from 'bullmq';
 import { REPOSITORY_INGESTION_QUEUE } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
-import { processRepositoryIngestion } from '../processors/repository-ingestion.js';
+import {
+  DEFAULT_INGESTION_WORKER_CONFIG,
+  type IngestionWorkerConfig,
+  processRepositoryIngestion,
+} from '../processors/repository-ingestion.js';
 import { processSystemPing, type SystemPingPayload } from '../processors/system-ping.js';
 
 export const SYSTEM_PING_QUEUE = 'forgelens-system-ping';
@@ -12,6 +16,7 @@ export function registerWorkers(
   prisma: PrismaClient,
   logger: Logger,
   concurrency = 1,
+  ingestionConfig: IngestionWorkerConfig = DEFAULT_INGESTION_WORKER_CONFIG,
 ): Worker[] {
   const systemPingWorker = new Worker<SystemPingPayload>(
     SYSTEM_PING_QUEUE,
@@ -24,7 +29,7 @@ export function registerWorkers(
 
   const ingestionWorker = new Worker(
     REPOSITORY_INGESTION_QUEUE,
-    async (job) => processRepositoryIngestion(job, prisma, logger),
+    async (job) => processRepositoryIngestion(job, prisma, logger, { config: ingestionConfig }),
     {
       connection,
       concurrency,
