@@ -6,6 +6,7 @@ import { createPrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
 import { createHealthServer } from './health.js';
 import { createPrismaOutboxStore, OutboxDispatcher } from './outbox/dispatcher.js';
+import { LeaseRecoverySweeper } from './outbox/recovery.js';
 import { registerWorkers } from './queues/registry.js';
 
 async function main(): Promise<void> {
@@ -44,6 +45,14 @@ async function main(): Promise<void> {
   const workers = registerWorkers(redis, prisma, logger, env.WORKER_CONCURRENCY);
   outboxDispatcher.start();
 
+  const leaseRecoverySweeper = new LeaseRecoverySweeper({
+    prisma,
+    logger,
+    pollIntervalMs: env.RECOVERY_POLL_INTERVAL_MS,
+    batchSize: env.OUTBOX_BATCH_SIZE,
+  });
+  leaseRecoverySweeper.start();
+
   const healthServer = createHealthServer(
     redis,
     prisma,
@@ -66,6 +75,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down worker');
     try {
+      await leaseRecoverySweeper.stop();
       await outboxDispatcher.stop();
       await Promise.all(workers.map((w) => w.close()));
       await ingestionQueue.close();

@@ -24,6 +24,7 @@ export const WorkerEnvSchema = z.object({
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(1),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(1000),
   OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(50).default(10),
+  RECOVERY_POLL_INTERVAL_MS: z.coerce.number().int().min(200).max(60000).default(5000),
 });
 export type WorkerEnv = z.infer<typeof WorkerEnvSchema>;
 

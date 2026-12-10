@@ -139,9 +139,9 @@ model OutboxEvent {
   aggregateId   String       @map("aggregate_id")
   payload       Json
   status        OutboxStatus @default(PENDING)
-  attemptCount  Int          @default(0) @map("attempt_count")
-  availableAt   DateTime     @default(now()) @map("available_at")
-  publishedAt   DateTime?    @map("published_at")
+  attemptCount   Int          @default(0) @map("attempt_count")
+  availableAt    DateTime     @default(dbgenerated("NOW()")) @map("available_at")
+  publishedAt    DateTime?    @map("published_at")
   claimedAt     DateTime?    @map("claimed_at")
   claimedBy     String?      @map("claimed_by")
   claimToken    String?      @map("claim_token")

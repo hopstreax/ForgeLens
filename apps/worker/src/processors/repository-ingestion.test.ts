@@ -3,7 +3,7 @@ import { UnrecoverableError, type Job } from 'bullmq';
 import type { IngestionStatus } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
-import { processRepositoryIngestion } from './repository-ingestion.js';
+import { ActiveLeaseHeldError, processRepositoryIngestion } from './repository-ingestion.js';
 
 interface MemoryIngestion {
   id: string;
@@ -273,15 +273,49 @@ describe('processRepositoryIngestion', () => {
     expect(getRecord()?.attemptCount).toBe(1);
   });
 
+  it('refuses silent completion on early redelivery while an active lease is unexpired', async () => {
+    const now = new Date('2026-12-10T12:00:00Z');
+    const futureLease = new Date('2026-12-10T12:01:00Z');
+    const { prisma, getRecord } = createMockIngestionPrisma(
+      makeQueuedRecord({
+        status: 'PROCESSING',
+        attemptCount: 1,
+        claimToken: 'active-worker-token',
+        leaseExpiresAt: futureLease,
+        startedAt: new Date('2026-12-10T11:59:50Z'),
+      }),
+    );
+
+    await expect(
+      processRepositoryIngestion(
+        makeJob({ attemptsMade: 1, attempts: 3 }),
+        prisma,
+        logger,
+        undefined,
+        { now },
+      ),
+    ).rejects.toThrow(ActiveLeaseHeldError);
+
+    // Must not touch or steal the live worker's lease
+    expect(getRecord()?.status).toBe('PROCESSING');
+    expect(getRecord()?.claimToken).toBe('active-worker-token');
+    expect(getRecord()?.attemptCount).toBe(1);
+  });
+
   it('handles duplicate/concurrent worker delivery safely via compare-and-set', async () => {
     const { prisma, getRecord } = createMockIngestionPrisma(makeQueuedRecord());
 
-    const [o1, o2] = await Promise.all([
+    const results = await Promise.allSettled([
       processRepositoryIngestion(makeJob(), prisma, logger),
       processRepositoryIngestion(makeJob(), prisma, logger),
     ]);
 
-    expect([o1.status, o2.status].sort()).toEqual(['completed', 'skipped']);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(ActiveLeaseHeldError);
     expect(getRecord()?.attemptCount).toBe(1);
+    expect(getRecord()?.status).toBe('COMPLETED');
   });
 });

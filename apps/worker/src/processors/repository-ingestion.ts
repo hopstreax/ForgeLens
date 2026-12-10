@@ -35,6 +35,13 @@ export interface ProcessIngestionOutcome {
   reason?: string;
 }
 
+export class ActiveLeaseHeldError extends Error {
+  constructor(ingestionId: string) {
+    super(`Ingestion ${ingestionId} is actively held by another worker lease`);
+    this.name = 'ActiveLeaseHeldError';
+  }
+}
+
 export interface ProcessIngestionOptions {
   leaseMs?: number;
   now?: Date;
@@ -62,8 +69,16 @@ export async function processRepositoryIngestion(
   }
 
   const payload = parsed.data;
-  const now = options.now ?? new Date();
   const leaseMs = options.leaseMs ?? 60_000;
+  let now = options.now;
+  if (!now) {
+    if (typeof (prisma as { $queryRaw?: unknown }).$queryRaw === 'function') {
+      const rows = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW() AS now`;
+      now = rows[0]?.now ?? new Date();
+    } else {
+      now = new Date();
+    }
+  }
   const claimToken = randomUUID();
   const leaseExpiresAt = new Date(now.getTime() + leaseMs);
 
@@ -126,7 +141,19 @@ export async function processRepositoryIngestion(
   });
 
   if (claimed.count === 0) {
-    logger.info(logCtx, 'Ingestion already claimed by active worker; skipping');
+    const latest = await prisma.repositoryIngestion.findUnique({
+      where: { id: payload.ingestionId },
+    });
+
+    if (latest && latest.status === 'PROCESSING' && latest.generation === payload.generation) {
+      logger.warn(
+        logCtx,
+        'Ingestion is actively PROCESSING under an unexpired lease; refusing silent completion',
+      );
+      throw new ActiveLeaseHeldError(payload.ingestionId);
+    }
+
+    logger.info(logCtx, 'Ingestion already claimed or transitioned; skipping');
     return { status: 'skipped', reason: 'concurrent_claim' };
   }
 
