@@ -297,3 +297,80 @@ export const RepositoryIngestionJobPayloadSchema = OutboxIngestionRequestedPaylo
   outboxEventId: z.string().uuid(),
 });
 export type RepositoryIngestionJobPayload = z.infer<typeof RepositoryIngestionJobPayloadSchema>;
+
+export const REPOSITORY_INVENTORY_QUEUE = 'repository-inventory' as const;
+export const OUTBOX_EVENT_INVENTORY_REQUESTED = 'repository.inventory.requested.v1' as const;
+
+export const InventoryStatusSchema = z.enum([
+  'PENDING',
+  'QUEUED',
+  'PROCESSING',
+  'COMPLETED',
+  'FAILED',
+]);
+export type InventoryStatus = z.infer<typeof InventoryStatusSchema>;
+
+export const GitObjectTypeSchema = z.enum(['BLOB', 'COMMIT']);
+export type GitObjectType = z.infer<typeof GitObjectTypeSchema>;
+
+export const InventoryFileCategorySchema = z.enum([
+  'SOURCE',
+  'TEST',
+  'CONFIG',
+  'DOCUMENTATION',
+  'BUILD_TOOLING',
+  'GENERATED',
+  'VENDORED',
+  'BINARY',
+  'UNKNOWN',
+]);
+export type InventoryFileCategory = z.infer<typeof InventoryFileCategorySchema>;
+
+export const InventoryExclusionReasonSchema = z.enum([
+  'SYMLINK',
+  'SUBMODULE',
+  'IGNORED_DIRECTORY',
+  'GENERATED_FILE',
+  'VENDORED_FILE',
+  'BINARY_FILE',
+  'OVERSIZED_FILE',
+]);
+export type InventoryExclusionReason = z.infer<typeof InventoryExclusionReasonSchema>;
+
+export const OutboxInventoryRequestedPayloadSchema = z.object({
+  schemaVersion: z.literal(REPOSITORY_CONTRACT_VERSION),
+  inventoryId: z.string().uuid(),
+  revisionId: z.string().uuid(),
+  repositoryId: z.string().uuid(),
+  commitSha: CommitShaSchema,
+  inventoryVersion: z.string().min(1),
+  generation: z.number().int().positive(),
+});
+export type OutboxInventoryRequestedPayload = z.infer<typeof OutboxInventoryRequestedPayloadSchema>;
+
+export const RepositoryInventoryJobPayloadSchema = OutboxInventoryRequestedPayloadSchema.extend({
+  outboxEventId: z.string().uuid(),
+});
+export type RepositoryInventoryJobPayload = z.infer<typeof RepositoryInventoryJobPayloadSchema>;
+
+export const RepositoryInventoryDtoSchema = z.object({
+  id: z.string().uuid(),
+  revisionId: z.string().uuid(),
+  inventoryVersion: z.string().min(1),
+  idempotencyKey: z.string().min(1),
+  status: InventoryStatusSchema,
+  generation: z.number().int().positive(),
+  attemptCount: z.number().int().nonnegative(),
+  discoveredCount: z.number().int().nonnegative(),
+  eligibleCount: z.number().int().nonnegative(),
+  excludedCount: z.number().int().nonnegative(),
+  totalEligibleBytes: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  errorCode: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  startedAt: z.string().datetime().nullable(),
+  completedAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type RepositoryInventoryDto = z.infer<typeof RepositoryInventoryDtoSchema>;

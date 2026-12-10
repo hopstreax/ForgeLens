@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { Queue } from 'bullmq';
 import {
   OUTBOX_EVENT_INGESTION_REQUESTED,
+  OUTBOX_EVENT_INVENTORY_REQUESTED,
   OutboxIngestionRequestedPayloadSchema,
+  OutboxInventoryRequestedPayloadSchema,
   RepositoryIngestionJobPayloadSchema,
+  RepositoryInventoryJobPayloadSchema,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
@@ -148,13 +151,24 @@ export function buildIngestionJobId(ingestionId: string, generation: number): st
   return `ingestion-${ingestionId}-gen-${generation}`;
 }
 
+export function buildInventoryJobId(inventoryId: string, generation: number): string {
+  return `inventory-${inventoryId}-gen-${generation}`;
+}
+
+export type OutboxQueues =
+  | Pick<Queue, 'add'>
+  | {
+      ingestion: Pick<Queue, 'add'>;
+      inventory?: Pick<Queue, 'add'>;
+    };
+
 export function computeOutboxBackoffMs(attemptCount: number): number {
   return Math.min(60_000, 1000 * 2 ** Math.max(0, attemptCount - 1));
 }
 
 export async function dispatchOutboxBatch(
   store: OutboxStore,
-  queue: Pick<Queue, 'add'>,
+  queues: OutboxQueues,
   logger: Logger,
   options: DispatchBatchOptions = {},
 ): Promise<{ claimed: number; published: number; failed: number; staleFenced: number }> {
@@ -163,6 +177,9 @@ export async function dispatchOutboxBatch(
   const leaseSeconds = options.leaseSeconds ?? 30;
   const maxAttempts = options.maxAttempts ?? 5;
 
+  const ingestionQueue = 'add' in queues ? queues : queues.ingestion;
+  const inventoryQueue = 'add' in queues ? queues : (queues.inventory ?? queues.ingestion);
+
   const events = await store.claimPending({ dispatcherId, batchSize, leaseSeconds });
   let published = 0;
   let failed = 0;
@@ -170,27 +187,40 @@ export async function dispatchOutboxBatch(
 
   for (const event of events) {
     try {
-      if (event.eventType !== OUTBOX_EVENT_INGESTION_REQUESTED) {
+      let jobId: string;
+      if (event.eventType === OUTBOX_EVENT_INGESTION_REQUESTED) {
+        const parsed = OutboxIngestionRequestedPayloadSchema.parse(event.payload);
+        const jobPayload = RepositoryIngestionJobPayloadSchema.parse({
+          ...parsed,
+          outboxEventId: event.id,
+        });
+        jobId = buildIngestionJobId(parsed.ingestionId, parsed.generation);
+
+        await ingestionQueue.add(OUTBOX_EVENT_INGESTION_REQUESTED, jobPayload, {
+          jobId,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 1000 },
+          removeOnComplete: { count: 100 },
+          removeOnFail: { count: 100 },
+        });
+      } else if (event.eventType === OUTBOX_EVENT_INVENTORY_REQUESTED) {
+        const parsed = OutboxInventoryRequestedPayloadSchema.parse(event.payload);
+        const jobPayload = RepositoryInventoryJobPayloadSchema.parse({
+          ...parsed,
+          outboxEventId: event.id,
+        });
+        jobId = buildInventoryJobId(parsed.inventoryId, parsed.generation);
+
+        await inventoryQueue.add(OUTBOX_EVENT_INVENTORY_REQUESTED, jobPayload, {
+          jobId,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 1000 },
+          removeOnComplete: { count: 100 },
+          removeOnFail: { count: 100 },
+        });
+      } else {
         throw new Error(`Unsupported outbox event type: ${event.eventType}`);
       }
-
-      const parsed = OutboxIngestionRequestedPayloadSchema.parse(event.payload);
-      const jobPayload = RepositoryIngestionJobPayloadSchema.parse({
-        ...parsed,
-        outboxEventId: event.id,
-      });
-      const jobId = buildIngestionJobId(parsed.ingestionId, parsed.generation);
-
-      await queue.add(OUTBOX_EVENT_INGESTION_REQUESTED, jobPayload, {
-        jobId,
-        attempts: 3,
-        backoff: {
-          type: 'exponential',
-          delay: 1000,
-        },
-        removeOnComplete: { count: 100 },
-        removeOnFail: { count: 100 },
-      });
 
       const finalized = await store.markPublished({
         id: event.id,
@@ -202,9 +232,8 @@ export async function dispatchOutboxBatch(
         logger.info(
           {
             eventId: event.id,
-            ingestionId: parsed.ingestionId,
-            repositoryId: parsed.repositoryId,
-            generation: parsed.generation,
+            eventType: event.eventType,
+            aggregateId: event.aggregateId,
             jobId,
             claimToken: event.claimToken,
           },
@@ -259,7 +288,7 @@ export async function dispatchOutboxBatch(
 
 export class OutboxDispatcher {
   private readonly store: OutboxStore;
-  private readonly queue: Pick<Queue, 'add'>;
+  private readonly queues: OutboxQueues;
   private readonly logger: Logger;
   private readonly pollIntervalMs: number;
   private readonly batchSize: number;
@@ -276,13 +305,13 @@ export class OutboxDispatcher {
 
   constructor(options: {
     store: OutboxStore;
-    queue: Pick<Queue, 'add'>;
+    queue: OutboxQueues;
     logger: Logger;
     pollIntervalMs: number;
     batchSize: number;
   }) {
     this.store = options.store;
-    this.queue = options.queue;
+    this.queues = options.queue;
     this.logger = options.logger;
     this.pollIntervalMs = options.pollIntervalMs;
     this.batchSize = options.batchSize;
@@ -322,7 +351,7 @@ export class OutboxDispatcher {
     this.inFlight = true;
     this.health.lastPollAt = new Date().toISOString();
     try {
-      await dispatchOutboxBatch(this.store, this.queue, this.logger, {
+      await dispatchOutboxBatch(this.store, this.queues, this.logger, {
         dispatcherId: this.dispatcherId,
         batchSize: this.batchSize,
       });

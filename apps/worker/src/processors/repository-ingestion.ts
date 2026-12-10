@@ -3,6 +3,9 @@ import { UnrecoverableError, type Job } from 'bullmq';
 import {
   assertIngestionTransition,
   isTerminalIngestionStatus,
+  OUTBOX_EVENT_INVENTORY_REQUESTED,
+  OutboxInventoryRequestedPayloadSchema,
+  REPOSITORY_CONTRACT_VERSION,
   RepositoryIngestionJobPayloadSchema,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
@@ -35,6 +38,7 @@ export interface IngestionWorkerConfig {
   gitMaxOutputBytes: number;
   gitMaxSnapshotBytes: number;
   leaseMs: number;
+  inventoryVersion: string;
 }
 
 export const DEFAULT_INGESTION_WORKER_CONFIG: IngestionWorkerConfig = {
@@ -43,6 +47,7 @@ export const DEFAULT_INGESTION_WORKER_CONFIG: IngestionWorkerConfig = {
   gitMaxOutputBytes: 2_097_152,
   gitMaxSnapshotBytes: 268_435_456,
   leaseMs: 60_000,
+  inventoryVersion: '1.0.0',
 };
 
 export interface IngestionExecutionDeps {
@@ -464,48 +469,137 @@ export async function processRepositoryIngestion(
       return { status: 'skipped', reason: 'lease_lost' };
     }
 
-    await prisma.repositorySnapshot.update({
-      where: { revisionId: revision.id },
-      data: {
-        status: 'VERIFIED',
-        storageKey: snapshotResult.storageKey,
-        objectFormat: snapshotResult.objectFormat,
-        verifiedAt: new Date(),
-        errorCode: null,
-        errorMessage: null,
-      },
-    });
-
-    await prisma.repositoryRevision.update({
-      where: { id: revision.id },
-      data: {
-        snapshotStatus: 'COMPLETED',
-        snapshotError: null,
-        completedAt: new Date(),
-      },
-    });
-
     stopHeartbeat();
     assertIngestionTransition('PROCESSING', 'COMPLETED');
-    const completed = await prisma.repositoryIngestion.updateMany({
-      where: {
-        id: payload.ingestionId,
-        status: 'PROCESSING',
-        generation: payload.generation,
-        claimToken,
-      },
-      data: {
-        status: 'COMPLETED',
-        executionStage: null,
-        claimToken: null,
-        leaseExpiresAt: null,
-        completedAt: new Date(),
-        errorCode: null,
-        errorMessage: null,
-      },
-    });
 
-    if (completed.count === 0) {
+    const finalizeTx = async (tx: PrismaClient): Promise<boolean> => {
+      await tx.repositorySnapshot.update({
+        where: { revisionId: revision.id },
+        data: {
+          status: 'VERIFIED',
+          storageKey: snapshotResult.storageKey,
+          objectFormat: snapshotResult.objectFormat,
+          verifiedAt: new Date(),
+          errorCode: null,
+          errorMessage: null,
+        },
+      });
+
+      await tx.repositoryRevision.update({
+        where: { id: revision.id },
+        data: {
+          snapshotStatus: 'COMPLETED',
+          snapshotError: null,
+          completedAt: new Date(),
+        },
+      });
+
+      const completed = await tx.repositoryIngestion.updateMany({
+        where: {
+          id: payload.ingestionId,
+          status: 'PROCESSING',
+          generation: payload.generation,
+          claimToken,
+        },
+        data: {
+          status: 'COMPLETED',
+          executionStage: null,
+          claimToken: null,
+          leaseExpiresAt: null,
+          completedAt: new Date(),
+          errorCode: null,
+          errorMessage: null,
+        },
+      });
+
+      if (completed.count === 0) {
+        return false;
+      }
+
+      // Atomically create or reuse RepositoryInventory and emit OutboxEvent
+      const inventoryIdempotencyKey = `${revision.id}:${config.inventoryVersion}`;
+      const existingInv = await tx.repositoryInventory.findUnique({
+        where: { idempotencyKey: inventoryIdempotencyKey },
+      });
+
+      if (!existingInv) {
+        const createdInv = await tx.repositoryInventory.create({
+          data: {
+            revisionId: revision.id,
+            inventoryVersion: config.inventoryVersion,
+            idempotencyKey: inventoryIdempotencyKey,
+            status: 'QUEUED',
+            generation: 1,
+          },
+        });
+
+        const invPayload = OutboxInventoryRequestedPayloadSchema.parse({
+          schemaVersion: REPOSITORY_CONTRACT_VERSION,
+          inventoryId: createdInv.id,
+          revisionId: revision.id,
+          repositoryId: repository.id,
+          commitSha: resolved.commitSha,
+          inventoryVersion: config.inventoryVersion,
+          generation: createdInv.generation,
+        });
+
+        await tx.outboxEvent.create({
+          data: {
+            eventType: OUTBOX_EVENT_INVENTORY_REQUESTED,
+            aggregateType: 'RepositoryInventory',
+            aggregateId: createdInv.id,
+            payload: invPayload,
+            status: 'PENDING',
+          },
+        });
+      } else if (existingInv.status === 'FAILED') {
+        const nextGen = existingInv.generation + 1;
+        const retried = await tx.repositoryInventory.updateMany({
+          where: {
+            id: existingInv.id,
+            status: 'FAILED',
+            generation: existingInv.generation,
+          },
+          data: {
+            status: 'QUEUED',
+            generation: nextGen,
+            errorCode: null,
+            errorMessage: null,
+          },
+        });
+
+        if (retried.count === 1) {
+          const invPayload = OutboxInventoryRequestedPayloadSchema.parse({
+            schemaVersion: REPOSITORY_CONTRACT_VERSION,
+            inventoryId: existingInv.id,
+            revisionId: revision.id,
+            repositoryId: repository.id,
+            commitSha: resolved.commitSha,
+            inventoryVersion: config.inventoryVersion,
+            generation: nextGen,
+          });
+
+          await tx.outboxEvent.create({
+            data: {
+              eventType: OUTBOX_EVENT_INVENTORY_REQUESTED,
+              aggregateType: 'RepositoryInventory',
+              aggregateId: existingInv.id,
+              payload: invPayload,
+              status: 'PENDING',
+            },
+          });
+        }
+      }
+
+      return true;
+    };
+
+    const committed =
+      typeof (prisma as { $transaction?: unknown }).$transaction === 'function'
+        ? await prisma.$transaction((tx) => finalizeTx(tx as unknown as PrismaClient))
+        : await finalizeTx(prisma);
+
+    if (!committed) {
       logger.warn(logCtx, 'Ingestion lease lost or state changed before completion');
       return { status: 'skipped', reason: 'lease_lost' };
     }

@@ -1,7 +1,9 @@
 import {
   assertIngestionTransition,
   OUTBOX_EVENT_INGESTION_REQUESTED,
+  OUTBOX_EVENT_INVENTORY_REQUESTED,
   OutboxIngestionRequestedPayloadSchema,
+  OutboxInventoryRequestedPayloadSchema,
   REPOSITORY_CONTRACT_VERSION,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
@@ -96,6 +98,94 @@ export async function recoverExpiredIngestions(
   return recovered;
 }
 
+export interface RecoveredInventoryRow {
+  id: string;
+  revisionId: string;
+  repositoryId: string;
+  commitSha: string;
+  inventoryVersion: string;
+  generation: number;
+}
+
+export async function recoverExpiredInventories(
+  prisma: PrismaClient,
+  logger: Logger,
+  options: { batchSize?: number } = {},
+): Promise<RecoveredInventoryRow[]> {
+  const batchSize = options.batchSize ?? 10;
+
+  const recovered = await prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<RecoveredInventoryRow[]>`
+      UPDATE repository_inventories ri
+      SET
+        status = 'QUEUED',
+        claim_token = NULL,
+        lease_expires_at = NULL,
+        generation = ri.generation + 1,
+        error_code = 'WORKER_LEASE_EXPIRED',
+        error_message = 'Inventory worker lease expired before completion; recovered for re-execution',
+        updated_at = NOW()
+      FROM repository_revisions rr
+      WHERE ri.id IN (
+        SELECT id
+        FROM repository_inventories
+        WHERE status = 'PROCESSING'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at < NOW()
+        ORDER BY lease_expires_at ASC
+        LIMIT ${batchSize}
+        FOR UPDATE SKIP LOCKED
+      )
+      AND rr.id = ri.revision_id
+      RETURNING
+        ri.id,
+        ri.revision_id AS "revisionId",
+        rr.repository_id AS "repositoryId",
+        rr.commit_sha AS "commitSha",
+        ri.inventory_version AS "inventoryVersion",
+        ri.generation
+    `;
+
+    for (const row of rows) {
+      const payload = OutboxInventoryRequestedPayloadSchema.parse({
+        schemaVersion: REPOSITORY_CONTRACT_VERSION,
+        inventoryId: row.id,
+        revisionId: row.revisionId,
+        repositoryId: row.repositoryId,
+        commitSha: row.commitSha,
+        inventoryVersion: row.inventoryVersion,
+        generation: row.generation,
+      });
+
+      await tx.outboxEvent.create({
+        data: {
+          eventType: OUTBOX_EVENT_INVENTORY_REQUESTED,
+          aggregateType: 'RepositoryInventory',
+          aggregateId: row.id,
+          payload,
+          status: 'PENDING',
+        },
+      });
+    }
+
+    return rows;
+  });
+
+  for (const row of recovered) {
+    logger.warn(
+      {
+        inventoryId: row.id,
+        revisionId: row.revisionId,
+        repositoryId: row.repositoryId,
+        generation: row.generation,
+      },
+      'Recovered expired PROCESSING inventory and queued outbox re-dispatch',
+    );
+  }
+
+  return recovered;
+}
+
 export class LeaseRecoverySweeper {
   private readonly prisma: PrismaClient;
   private readonly logger: Logger;
@@ -142,9 +232,15 @@ export class LeaseRecoverySweeper {
     }
     this.inFlight = true;
     try {
-      return await recoverExpiredIngestions(this.prisma, this.logger, {
-        batchSize: this.batchSize,
-      });
+      const [ingRecovered] = await Promise.all([
+        recoverExpiredIngestions(this.prisma, this.logger, {
+          batchSize: this.batchSize,
+        }),
+        recoverExpiredInventories(this.prisma, this.logger, {
+          batchSize: this.batchSize,
+        }),
+      ]);
+      return ingRecovered;
     } catch (err) {
       this.logger.error(
         { err: err instanceof Error ? err.message : 'Unknown lease recovery error' },

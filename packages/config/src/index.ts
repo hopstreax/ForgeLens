@@ -30,6 +30,22 @@ export const WorkerEnvSchema = z.object({
   GIT_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
   GIT_MAX_OUTPUT_BYTES: z.coerce.number().int().min(4096).max(52428800).default(2097152),
   GIT_MAX_SNAPSHOT_BYTES: z.coerce.number().int().min(1048576).max(2147483648).default(268435456),
+  INVENTORY_VERSION: z.string().min(1).default('1.0.0'),
+  INVENTORY_MAX_FILES: z.coerce.number().int().min(1).max(250000).default(25000),
+  INVENTORY_MAX_FILE_BYTES: z.coerce.number().int().min(1024).max(52428800).default(1048576),
+  INVENTORY_MAX_TOTAL_ELIGIBLE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(1073741824)
+    .default(52428800),
+  INVENTORY_MAX_TREE_OUTPUT_BYTES: z.coerce
+    .number()
+    .int()
+    .min(4096)
+    .max(134217728)
+    .default(8388608),
+  INVENTORY_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
 });
 export type WorkerEnv = z.infer<typeof WorkerEnvSchema>;
 

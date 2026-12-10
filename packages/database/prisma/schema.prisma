@@ -53,6 +53,41 @@ enum SnapshotStatus {
   FAILED
 }
 
+enum InventoryStatus {
+  PENDING
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum GitObjectType {
+  BLOB
+  COMMIT
+}
+
+enum InventoryFileCategory {
+  SOURCE
+  TEST
+  CONFIG
+  DOCUMENTATION
+  BUILD_TOOLING
+  GENERATED
+  VENDORED
+  BINARY
+  UNKNOWN
+}
+
+enum InventoryExclusionReason {
+  SYMLINK
+  SUBMODULE
+  IGNORED_DIRECTORY
+  GENERATED_FILE
+  VENDORED_FILE
+  BINARY_FILE
+  OVERSIZED_FILE
+}
+
 enum OutboxStatus {
   PENDING
   PROCESSING
@@ -107,6 +142,7 @@ model RepositoryRevision {
   createdAt      DateTime              @default(now()) @map("created_at")
   updatedAt      DateTime              @updatedAt @map("updated_at")
   snapshot       RepositorySnapshot?
+  inventories    RepositoryInventory[]
   indexes        RepositoryIndex[]
   ingestions     RepositoryIngestion[]
 
@@ -206,4 +242,59 @@ model RepositorySnapshot {
 
   @@index([status])
   @@map("repository_snapshots")
+}
+
+/// Deterministic repository inventory execution anchored to an immutable RepositoryRevision.
+model RepositoryInventory {
+  id                 String                    @id @default(uuid())
+  revisionId         String                    @map("revision_id")
+  revision           RepositoryRevision        @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  inventoryVersion   String                    @map("inventory_version")
+  idempotencyKey     String                    @unique @map("idempotency_key")
+  status             InventoryStatus           @default(QUEUED)
+  generation         Int                       @default(1)
+  attemptCount       Int                       @default(0) @map("attempt_count")
+  claimToken         String?                   @map("claim_token")
+  leaseExpiresAt     DateTime?                 @map("lease_expires_at")
+  discoveredCount    Int                       @default(0) @map("discovered_count")
+  eligibleCount      Int                       @default(0) @map("eligible_count")
+  excludedCount      Int                       @default(0) @map("excluded_count")
+  totalEligibleBytes Int                       @default(0) @map("total_eligible_bytes")
+  durationMs         Int?                      @map("duration_ms")
+  errorCode          String?                   @map("error_code")
+  errorMessage       String?                   @map("error_message")
+  startedAt          DateTime?                 @map("started_at")
+  completedAt        DateTime?                 @map("completed_at")
+  createdAt          DateTime                  @default(now()) @map("created_at")
+  updatedAt          DateTime                  @updatedAt @map("updated_at")
+  files              RepositoryInventoryFile[]
+
+  @@unique([revisionId, inventoryVersion])
+  @@index([revisionId, status])
+  @@index([status, leaseExpiresAt])
+  @@map("repository_inventories")
+}
+
+/// File-level inventory entry staged by generation under a RepositoryInventory.
+/// Downstream consumers must query files only for COMPLETED inventories.
+model RepositoryInventoryFile {
+  id              String                    @id @default(uuid())
+  inventoryId     String                    @map("inventory_id")
+  inventory       RepositoryInventory       @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  generation      Int
+  path            String
+  objectSha       String                    @map("object_sha") @db.VarChar(64)
+  objectType      GitObjectType             @map("object_type")
+  fileMode        String                    @map("file_mode") @db.VarChar(16)
+  sizeBytes       Int?                      @map("size_bytes")
+  isExecutable    Boolean                   @default(false) @map("is_executable")
+  language        String?
+  category        InventoryFileCategory
+  included        Boolean
+  exclusionReason InventoryExclusionReason? @map("exclusion_reason")
+  createdAt       DateTime                  @default(now()) @map("created_at")
+
+  @@unique([inventoryId, generation, path])
+  @@index([inventoryId, included, category])
+  @@map("repository_inventory_files")
 }

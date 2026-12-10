@@ -27,6 +27,11 @@ export interface GitExecResult {
   stderr: string;
 }
 
+export interface GitExecBufferResult {
+  stdout: Buffer;
+  stderr: string;
+}
+
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 export function buildSanitizedGitEnv(): NodeJS.ProcessEnv {
@@ -177,10 +182,13 @@ export async function assertSafeGitRemoteUrl(
  * Executes `git` with `shell: false`, hardened config flags, sanitized environment,
  * explicit timeout, and bounded output capture.
  */
-export async function execGit(args: string[], options: GitExecOptions): Promise<GitExecResult> {
+export async function execGitBuffer(
+  args: string[],
+  options: GitExecOptions,
+): Promise<GitExecBufferResult> {
   const fullArgs = [...buildHardenedGitConfigArgs(options.allowLocalFileForTesting), ...args];
 
-  return new Promise<GitExecResult>((resolve, reject) => {
+  return new Promise<GitExecBufferResult>((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(new GitExecutionError('GIT_ABORTED', 'Git operation aborted before start', true));
       return;
@@ -261,7 +269,7 @@ export async function execGit(args: string[], options: GitExecOptions): Promise<
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', onAbort);
 
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stdout = Buffer.concat(stdoutChunks);
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
 
       if (code === 0) {
@@ -270,7 +278,7 @@ export async function execGit(args: string[], options: GitExecOptions): Promise<
       }
 
       const safeStderr = stderr.trim().slice(0, 400);
-      const safeStdout = stdout.trim().slice(0, 200);
+      const safeStdout = stdout.toString('utf8').trim().slice(0, 200);
       const detail = safeStderr || safeStdout || 'no output';
       const isTransient =
         /timed out|could not resolve host|connection reset|502|503|504|temporarily unavailable/i.test(
@@ -285,4 +293,12 @@ export async function execGit(args: string[], options: GitExecOptions): Promise<
       );
     });
   });
+}
+
+export async function execGit(args: string[], options: GitExecOptions): Promise<GitExecResult> {
+  const res = await execGitBuffer(args, options);
+  return {
+    stdout: res.stdout.toString('utf8'),
+    stderr: res.stderr,
+  };
 }

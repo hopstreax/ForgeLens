@@ -136,6 +136,20 @@ function createMockIngestionPrisma(initial: MemoryIngestion | null) {
         return { count: 1 };
       },
     },
+    repositoryInventory: {
+      findUnique: async () => null,
+      create: async ({ data }: { data: Record<string, unknown> }) => ({
+        id: '77777777-7777-4777-8777-777777777777',
+        ...data,
+      }),
+      updateMany: async () => ({ count: 1 }),
+    },
+    outboxEvent: {
+      create: async ({ data }: { data: Record<string, unknown> }) => ({
+        id: '88888888-8888-4888-8888-888888888888',
+        ...data,
+      }),
+    },
     repositoryIngestion: {
       findUnique: async ({ where }: { where: { id: string } }) => {
         if (!record || record.id !== where.id) return null;
