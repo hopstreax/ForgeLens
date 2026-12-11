@@ -103,3 +103,14 @@ Recording component versions in response metadata alone is insufficient if `Repo
 | Breaking wire schema or `symbolId` change                | `contractVersion` (`v1` -> `v2`) + `analyzerVersion` **MAJOR** | Yes                             | Removing/renaming required fields, changing `symbolId` canonical tuple.            |
 | Normalization, extraction, grammar, or TS version change | `analyzerVersion` **MINOR** (and `normalizationVersion`)       | Yes (new `RepositoryIndex` row) | New `SymbolKind`, changed `overloadIndex`, upgraded grammar or TypeScript version. |
 | Bugfix/perf optimization preserving identical facts      | `analyzerVersion` **PATCH**                                    | Optional                        | Memory tuning, logging improvements without altering extracted facts.              |
+
+### 3.8 Tree-sitter Parser Isolation & Execution Decisions (Milestone 2.1B)
+
+1. **One subprocess per analysis request (Stage 2.1B-3):** Initial implementation spawns one fresh parser subprocess per HTTP analysis request rather than a long-lived pooled parser, avoiding cross-request state or native memory leaks.
+2. **Bounded concurrency:** Only **one** parser subprocess runs concurrently by default.
+3. **Hard parent-enforced deadline (Stage 2.1B-3):** The FastAPI parent process enforces the hard request wall-clock deadline and terminates (`SIGKILL` / `TerminateProcess`) the entire parser subprocess on expiry.
+4. **Cooperative Tree-sitter cancellation (Stage 2.1B-1):** `tree-sitter`'s `progress_callback` (with a chunked read callback) provides cooperative per-file deadline checks only; it cannot interrupt stuck native code between checkpoints and is never a substitute for the parent subprocess kill watchdog.
+5. **Bounded payloads and IPC:** Request payloads, `stdout`, and `stderr` between parent and parser subprocess must be strictly bounded.
+6. **Memory limits across environments:** On Windows development hosts, Python-level `ResourceBudget` bounds (`max_file_bytes`, `max_ast_nodes`, `max_ast_depth`) are **not** hard OS memory limits (`resource.setrlimit` is unavailable on Windows). Production Linux deployments **must** enforce OS/container cgroup CPU and memory limits.
+7. **Effective version identity:** Installed `tree-sitter`, `tree-sitter-typescript`, and `tree-sitter-javascript` runtime/grammar versions are read dynamically from package metadata and included in `AnalyzerVersionInfo.effectiveVersionHash`.
+8. **Zero code execution:** Tree-sitter parses raw UTF-8 bytes into CSTs only; repository code is never executed.

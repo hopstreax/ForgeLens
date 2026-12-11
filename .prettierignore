@@ -10,4 +10,5 @@ services/analyzer/.venv
 services/analyzer/.pytest_cache
 services/analyzer/.mypy_cache
 services/analyzer/.ruff_cache
+services/analyzer/tests/fixtures/corpus
 packages/database/src/generated
