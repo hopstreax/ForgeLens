@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from analyzer.schemas.indexing import AnalyzeSymbolsRequest, AnalyzeSymbolsRespo
 
 AnalyzerFailureCode = Literal[
     "ANALYZER_REQUEST_TOO_LARGE",
+    "ANALYZER_FILE_TOO_LARGE",
+    "ANALYZER_CONFIG_TOO_LARGE",
     "ANALYZER_BUSY",
     "ANALYZER_TIMEOUT",
     "ANALYZER_OUTPUT_LIMIT_EXCEEDED",
@@ -151,6 +154,36 @@ class SubprocessAnalyzerHost:
         self._semaphore = asyncio.Semaphore(self._config.max_concurrency)
         self._active_count = 0
         self._max_observed_active = 0
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
+
+    def _schedule_orphan_cleanup(
+        self,
+        spawn_task: asyncio.Task[asyncio.subprocess.Process] | None,
+        proc: asyncio.subprocess.Process | None,
+        restricted_cwd: tempfile.TemporaryDirectory[str],
+    ) -> None:
+        async def _reap() -> None:
+            target = proc
+            try:
+                if target is None and spawn_task is not None:
+                    if not spawn_task.done():
+                        target = await spawn_task
+                    elif not spawn_task.cancelled() and spawn_task.exception() is None:
+                        target = spawn_task.result()
+                if target is not None:
+                    await _terminate_process_tree(
+                        target,
+                        grace_ms=self._config.terminate_grace_ms,
+                    )
+            except Exception:
+                pass
+            finally:
+                with contextlib.suppress(Exception):
+                    restricted_cwd.cleanup()
+
+        task = asyncio.create_task(_reap())
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     @property
     def config(self) -> SubprocessHostConfig:
@@ -165,10 +198,16 @@ class SubprocessAnalyzerHost:
         return self._max_observed_active
 
     def _validate_request_limits(self, request: AnalyzeSymbolsRequest) -> bytes:
-        if len(request.files) > self._config.max_files_per_batch:
+        config_bytes = sum(
+            len(c.content.encode("utf-8", errors="replace")) for c in request.config_files
+        )
+        if config_bytes > self._config.max_request_bytes:
             raise AnalyzerExecutionError(
-                "ANALYZER_REQUEST_TOO_LARGE",
-                f"File count {len(request.files)} exceeds limit {self._config.max_files_per_batch}",
+                "ANALYZER_CONFIG_TOO_LARGE",
+                (
+                    f"Config files size {config_bytes} exceeds request limit "
+                    f"{self._config.max_request_bytes}"
+                ),
                 http_status=413,
             )
 
@@ -177,7 +216,7 @@ class SubprocessAnalyzerHost:
             file_bytes = len(f.content.encode("utf-8", errors="replace"))
             if file_bytes > self._config.max_file_bytes:
                 raise AnalyzerExecutionError(
-                    "ANALYZER_REQUEST_TOO_LARGE",
+                    "ANALYZER_FILE_TOO_LARGE",
                     (
                         f"Source file '{f.path}' size {file_bytes} exceeds limit "
                         f"{self._config.max_file_bytes}"
@@ -185,6 +224,13 @@ class SubprocessAnalyzerHost:
                     http_status=413,
                 )
             agg_bytes += file_bytes
+
+        if len(request.files) > self._config.max_files_per_batch:
+            raise AnalyzerExecutionError(
+                "ANALYZER_REQUEST_TOO_LARGE",
+                f"File count {len(request.files)} exceeds limit {self._config.max_files_per_batch}",
+                http_status=413,
+            )
 
         if agg_bytes > self._config.max_aggregate_source_bytes:
             raise AnalyzerExecutionError(
@@ -198,6 +244,15 @@ class SubprocessAnalyzerHost:
 
         payload_bytes = request.model_dump_json(by_alias=True).encode("utf-8")
         if len(payload_bytes) > self._config.max_request_bytes:
+            if len(request.files) == 1 and config_bytes < self._config.max_request_bytes // 2:
+                raise AnalyzerExecutionError(
+                    "ANALYZER_FILE_TOO_LARGE",
+                    (
+                        f"Single-file request size {len(payload_bytes)} exceeds limit "
+                        f"{self._config.max_request_bytes}"
+                    ),
+                    http_status=413,
+                )
             raise AnalyzerExecutionError(
                 "ANALYZER_REQUEST_TOO_LARGE",
                 (
@@ -243,12 +298,34 @@ class SubprocessAnalyzerHost:
         )
         sanitized_env = build_sanitized_env()
 
-        with tempfile.TemporaryDirectory(prefix="forgelens-analyzer-") as restricted_cwd:
-            proc: asyncio.subprocess.Process | None = None
+        restricted_cwd_obj = tempfile.TemporaryDirectory(prefix="forgelens-analyzer-")
+        restricted_cwd = restricted_cwd_obj.name
+        proc: asyncio.subprocess.Process | None = None
+        spawn_task: asyncio.Task[asyncio.subprocess.Process] | None = None
+        handed_to_bg_cleanup = False
 
-            async def _spawn_and_communicate() -> tuple[bytes, bytes, int]:
-                nonlocal proc
-                proc = await asyncio.create_subprocess_exec(
+        async def _cleanup_spawned_process() -> None:
+            nonlocal proc
+            if proc is None and spawn_task is not None:
+                try:
+                    if not spawn_task.done():
+                        proc = await asyncio.shield(spawn_task)
+                    elif not spawn_task.cancelled() and spawn_task.exception() is None:
+                        proc = spawn_task.result()
+                except Exception:
+                    proc = None
+            if proc is not None:
+                await asyncio.shield(
+                    _terminate_process_tree(
+                        proc,
+                        grace_ms=self._config.terminate_grace_ms,
+                    )
+                )
+
+        async def _spawn_and_communicate() -> tuple[bytes, bytes, int]:
+            nonlocal proc, spawn_task
+            spawn_task = asyncio.create_task(
+                asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
@@ -256,53 +333,52 @@ class SubprocessAnalyzerHost:
                     cwd=restricted_cwd,
                     env=sanitized_env,
                 )
+            )
+            proc = await asyncio.shield(spawn_task)
 
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.write(payload_bytes)
-                        await proc.stdin.drain()
-                        proc.stdin.close()
-                        await proc.stdin.wait_closed()
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
-
-                stdout_task = asyncio.create_task(
-                    _read_bounded_stream(
-                        proc.stdout,
-                        stream_name="stdout",
-                        max_bytes=self._config.max_stdout_bytes,
-                    )
-                )
-                stderr_task = asyncio.create_task(
-                    _read_bounded_stream(
-                        proc.stderr,
-                        stream_name="stderr",
-                        max_bytes=self._config.max_stderr_bytes,
-                    )
-                )
-
+            if proc.stdin is not None:
                 try:
-                    stdout_bytes, stderr_bytes = await asyncio.gather(stdout_task, stderr_task)
-                except BaseException:
-                    stdout_task.cancel()
-                    stderr_task.cancel()
-                    await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-                    raise
+                    proc.stdin.write(payload_bytes)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                    await proc.stdin.wait_closed()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
-                returncode = await proc.wait()
-                return stdout_bytes, stderr_bytes, returncode
+            stdout_task = asyncio.create_task(
+                _read_bounded_stream(
+                    proc.stdout,
+                    stream_name="stdout",
+                    max_bytes=self._config.max_stdout_bytes,
+                )
+            )
+            stderr_task = asyncio.create_task(
+                _read_bounded_stream(
+                    proc.stderr,
+                    stream_name="stderr",
+                    max_bytes=self._config.max_stderr_bytes,
+                )
+            )
 
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.gather(stdout_task, stderr_task)
+            except BaseException:
+                stdout_task.cancel()
+                stderr_task.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                raise
+
+            returncode = await proc.wait()
+            return stdout_bytes, stderr_bytes, returncode
+
+        try:
             try:
                 stdout_bytes, stderr_bytes, returncode = await asyncio.wait_for(
                     _spawn_and_communicate(),
                     timeout=self._config.hard_timeout_ms / 1000.0,
                 )
             except TimeoutError as exc:
-                if proc is not None:
-                    await _terminate_process_tree(
-                        proc,
-                        grace_ms=self._config.terminate_grace_ms,
-                    )
+                await _cleanup_spawned_process()
                 raise AnalyzerExecutionError(
                     "ANALYZER_TIMEOUT",
                     (
@@ -312,25 +388,22 @@ class SubprocessAnalyzerHost:
                     http_status=504,
                 ) from exc
             except asyncio.CancelledError:
-                if proc is not None:
-                    await asyncio.shield(
-                        _terminate_process_tree(
-                            proc,
-                            grace_ms=self._config.terminate_grace_ms,
-                        )
-                    )
+                try:
+                    await _cleanup_spawned_process()
+                except BaseException:
+                    handed_to_bg_cleanup = True
+                    self._schedule_orphan_cleanup(spawn_task, proc, restricted_cwd_obj)
                 raise
             except _OutputLimitExceededError as exc:
-                if proc is not None:
-                    await _terminate_process_tree(
-                        proc,
-                        grace_ms=self._config.terminate_grace_ms,
-                    )
+                await _cleanup_spawned_process()
                 raise AnalyzerExecutionError(
                     "ANALYZER_OUTPUT_LIMIT_EXCEEDED",
                     str(exc),
                     http_status=502,
                 ) from exc
+        finally:
+            if not handed_to_bg_cleanup:
+                restricted_cwd_obj.cleanup()
 
         if returncode != 0:
             err_excerpt = stderr_bytes.decode("utf-8", errors="replace").strip()[:300]

@@ -5,7 +5,9 @@ from fastapi import FastAPI
 
 from analyzer.api.routes.analyze import router as analyze_router
 from analyzer.api.routes.health import router as health_router
-from analyzer.config import get_settings
+from analyzer.config import AnalyzerSettings, get_settings
+from analyzer.engine.grammars import GrammarRegistry
+from analyzer.engine.parser_runner import build_version_info
 from analyzer.engine.subprocess_host import SubprocessAnalyzerHost, SubprocessHostConfig
 from analyzer.logging import configure_logging
 
@@ -19,27 +21,36 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     logger.info("Analyzer service shutting down")
 
 
-def create_app(*, host_config: SubprocessHostConfig | None = None) -> FastAPI:
-    settings = get_settings()
+def create_app(
+    *,
+    settings: AnalyzerSettings | None = None,
+    host_config: SubprocessHostConfig | None = None,
+) -> FastAPI:
+    resolved_settings = settings if settings is not None else get_settings()
     resolved_config = (
         host_config
         if host_config is not None
         else SubprocessHostConfig(
-            max_concurrency=settings.max_concurrency,
-            max_request_bytes=settings.max_request_bytes,
-            max_files_per_batch=settings.max_files_per_batch,
-            max_file_bytes=settings.max_file_bytes,
-            max_aggregate_source_bytes=settings.max_aggregate_source_bytes,
-            max_stdout_bytes=settings.max_stdout_bytes,
-            max_stderr_bytes=settings.max_stderr_bytes,
-            hard_timeout_ms=settings.hard_timeout_ms,
-            terminate_grace_ms=settings.terminate_grace_ms,
+            max_concurrency=resolved_settings.max_concurrency,
+            max_request_bytes=resolved_settings.max_request_bytes,
+            max_files_per_batch=resolved_settings.max_files_per_batch,
+            max_file_bytes=resolved_settings.max_file_bytes,
+            max_aggregate_source_bytes=resolved_settings.max_aggregate_source_bytes,
+            max_stdout_bytes=resolved_settings.max_stdout_bytes,
+            max_stderr_bytes=resolved_settings.max_stderr_bytes,
+            hard_timeout_ms=resolved_settings.hard_timeout_ms,
+            terminate_grace_ms=resolved_settings.terminate_grace_ms,
         )
     )
     app = FastAPI(
         title="ForgeLens Analyzer",
-        version=settings.version,
+        version=resolved_settings.version,
         lifespan=lifespan,
+    )
+    app.state.internal_token = resolved_settings.internal_token
+    app.state.version_info = build_version_info(
+        analyzer_version=resolved_settings.version,
+        registry=GrammarRegistry(),
     )
     app.state.analyzer_host = SubprocessAnalyzerHost(resolved_config)
     app.include_router(health_router)

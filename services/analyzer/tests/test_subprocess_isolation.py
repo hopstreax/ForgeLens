@@ -8,7 +8,9 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
+from analyzer.config import AnalyzerSettings
 from analyzer.engine.subprocess_host import (
     AnalyzerExecutionError,
     SubprocessAnalyzerHost,
@@ -16,7 +18,7 @@ from analyzer.engine.subprocess_host import (
     build_sanitized_env,
 )
 from analyzer.main import create_app
-from analyzer.schemas.indexing import AnalyzeSymbolsRequest
+from analyzer.schemas.indexing import AnalyzerVersionInfo, AnalyzeSymbolsRequest
 
 FIXTURES_DIR = (
     Path(__file__).resolve().parents[3] / "packages" / "contracts" / "fixtures" / "indexing"
@@ -217,12 +219,28 @@ def test_oversized_request_rejected_before_spawning() -> None:
     never_spawn_cmd = (sys.executable, "-c", "import sys; sys.exit(99)")
     host = SubprocessAnalyzerHost(
         SubprocessHostConfig(
-            max_request_bytes=200,
+            max_request_bytes=600,
             command=never_spawn_cmd,
         )
     )
+    req = _make_request(
+        files=[
+            {
+                "path": "src/a.ts",
+                "objectSha": "a" * 40,
+                "language": "typescript",
+                "content": "x" * 200,
+            },
+            {
+                "path": "src/b.ts",
+                "objectSha": "b" * 40,
+                "language": "typescript",
+                "content": "y" * 200,
+            },
+        ]
+    )
     with pytest.raises(AnalyzerExecutionError) as exc_info:
-        asyncio.run(host.analyze(_make_request()))
+        asyncio.run(host.analyze(req))
     assert exc_info.value.code == "ANALYZER_REQUEST_TOO_LARGE"
     assert exc_info.value.http_status == 413
 
@@ -340,7 +358,7 @@ def test_http_boundary_rejects_oversized_raw_body_and_file_limits_before_spawn()
         ).model_dump(mode="json", by_alias=True)
         r_file = client.post("/internal/v1/analyze/symbols", json=req_big_file)
         assert r_file.status_code == 413
-        assert r_file.json()["error"]["code"] == "ANALYZER_REQUEST_TOO_LARGE"
+        assert r_file.json()["error"]["code"] == "ANALYZER_FILE_TOO_LARGE"
 
         # 3. Excessive file count (2 > max_files_per_batch=1)
         req_many = _make_request(
@@ -362,6 +380,161 @@ def test_http_boundary_rejects_oversized_raw_body_and_file_limits_before_spawn()
         r_many = client.post("/internal/v1/analyze/symbols", json=req_many)
         assert r_many.status_code == 413
         assert r_many.json()["error"]["code"] == "ANALYZER_REQUEST_TOO_LARGE"
+
+    # 4. Excessive config files (unsplittable envelope/config error)
+    host_cfg = SubprocessAnalyzerHost(
+        SubprocessHostConfig(
+            max_request_bytes=1200,
+            command=(sys.executable, "-c", "import sys; sys.exit(99)"),
+        )
+    )
+    cfg_req = _make_request()
+    cfg_req = AnalyzeSymbolsRequest.model_validate(
+        {
+            **cfg_req.model_dump(mode="json", by_alias=True),
+            "configFiles": [
+                {"path": "tsconfig.json", "objectSha": "c" * 40, "content": "x" * 1300}
+            ],
+        }
+    )
+    with pytest.raises(AnalyzerExecutionError) as cfg_exc:
+        asyncio.run(host_cfg.analyze(cfg_req))
+    assert cfg_exc.value.code == "ANALYZER_CONFIG_TOO_LARGE"
+    assert cfg_exc.value.http_status == 413
+
+
+def test_spawn_race_cancellation_and_timeout_terminate_late_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid_file = tmp_path / "race_child.pid"
+    script = tmp_path / "race_child.py"
+    script.write_text(
+        f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.5)
+""",
+        encoding="utf-8",
+    )
+
+    real_create = asyncio.create_subprocess_exec
+    spawn_started = asyncio.Event()
+    allow_return = asyncio.Event()
+
+    async def delayed_create(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await real_create(*args, **kwargs)
+        while not pid_file.exists():
+            await asyncio.sleep(0.01)
+        spawn_started.set()
+        await allow_return.wait()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_create)
+
+    # 1. Cancellation while spawn_task is pending after OS process creation
+    async def _run_cancel_during_spawn() -> None:
+        host = SubprocessAnalyzerHost(
+            SubprocessHostConfig(
+                hard_timeout_ms=5_000,
+                terminate_grace_ms=100,
+                command=(sys.executable, str(script)),
+            )
+        )
+        task = asyncio.create_task(host.analyze(_make_request()))
+        await spawn_started.wait()
+        task.cancel()
+        await asyncio.sleep(0.02)
+        allow_return.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert host.active_count == 0
+
+    asyncio.run(_run_cancel_during_spawn())
+    pid1 = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(OSError):
+        os.kill(pid1, 0)
+
+    # 2. Hard timeout while spawn_task is pending
+    pid_file.unlink()
+    spawn_started.clear()
+    allow_return.clear()
+
+    async def delayed_timeout_create(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await real_create(*args, **kwargs)
+        while not pid_file.exists():
+            await asyncio.sleep(0.01)
+        spawn_started.set()
+        await asyncio.sleep(0.25)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_timeout_create)
+
+    async def _run_timeout_during_spawn() -> None:
+        host = SubprocessAnalyzerHost(
+            SubprocessHostConfig(
+                hard_timeout_ms=50,
+                terminate_grace_ms=100,
+                command=(sys.executable, str(script)),
+            )
+        )
+        with pytest.raises(AnalyzerExecutionError) as exc_info:
+            await host.analyze(_make_request())
+        assert exc_info.value.code == "ANALYZER_TIMEOUT"
+        assert exc_info.value.http_status == 504
+
+    asyncio.run(_run_timeout_during_spawn())
+    pid2 = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(OSError):
+        os.kill(pid2, 0)
+
+
+def test_internal_auth_and_version_endpoint_policy() -> None:
+    with pytest.raises(ValidationError, match="ANALYZER_INTERNAL_TOKEN"):
+        AnalyzerSettings(env="production", internal_token=None)
+    with pytest.raises(ValidationError, match="ANALYZER_INTERNAL_TOKEN"):
+        AnalyzerSettings(env="production", internal_token="too-short")
+
+    secret = "a" * 32
+    prod_settings = AnalyzerSettings(env="production", internal_token=secret)
+    app = create_app(settings=prod_settings)
+    req_json: dict[str, Any] = json.loads(
+        (FIXTURES_DIR / "analyze-symbols-request.valid.json").read_text(encoding="utf-8")
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/internal/v1/health").status_code == 200
+
+        assert client.get("/internal/v1/version").status_code == 401
+        assert (
+            client.get(
+                "/internal/v1/version",
+                headers={"X-Internal-Service-Token": "b" * 32},
+            ).status_code
+            == 401
+        )
+        assert client.post("/internal/v1/analyze/symbols", json=req_json).status_code == 401
+
+        ver_resp = client.get(
+            "/internal/v1/version",
+            headers={"X-Internal-Service-Token": secret},
+        )
+        assert ver_resp.status_code == 200
+        parsed_ver = AnalyzerVersionInfo.model_validate(ver_resp.json())
+        assert parsed_ver.contract_version == "v1"
+        assert len(parsed_ver.effective_version_hash) == 64
+
+        ok_analyze = client.post(
+            "/internal/v1/analyze/symbols",
+            json=req_json,
+            headers={"X-Internal-Service-Token": secret},
+        )
+        assert ok_analyze.status_code == 200
+        assert (
+            ok_analyze.json()["versionInfo"]["effectiveVersionHash"]
+            == parsed_ver.effective_version_hash
+        )
 
 
 def test_parent_cancellation_terminates_running_child_without_orphan(tmp_path: Path) -> None:
