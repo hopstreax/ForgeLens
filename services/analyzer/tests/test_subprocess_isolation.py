@@ -1,0 +1,402 @@
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from analyzer.engine.subprocess_host import (
+    AnalyzerExecutionError,
+    SubprocessAnalyzerHost,
+    SubprocessHostConfig,
+    build_sanitized_env,
+)
+from analyzer.main import create_app
+from analyzer.schemas.indexing import AnalyzeSymbolsRequest
+
+FIXTURES_DIR = (
+    Path(__file__).resolve().parents[3] / "packages" / "contracts" / "fixtures" / "indexing"
+)
+
+
+def _make_request(
+    *,
+    files: list[dict[str, str]] | None = None,
+    max_file_bytes: int = 1_048_576,
+    max_ast_nodes: int = 500_000,
+    parse_timeout_ms: int = 5_000,
+) -> AnalyzeSymbolsRequest:
+    default_files = [
+        {
+            "path": "src/app.ts",
+            "objectSha": "a" * 40,
+            "language": "typescript",
+            "content": "export function greet(name: string): string { return name; }\n",
+        }
+    ]
+    return AnalyzeSymbolsRequest.model_validate(
+        {
+            "contractVersion": "v1",
+            "revisionId": str(uuid4()),
+            "commitSha": "b" * 40,
+            "indexId": str(uuid4()),
+            "generation": 1,
+            "analyzerVersion": "0.1.0",
+            "enableCompilerEnrichment": False,
+            "files": files if files is not None else default_files,
+            "configFiles": [],
+            "limits": {
+                "parseTimeoutMs": parse_timeout_ms,
+                "compilerTimeoutMs": 5000,
+                "maxFileBytes": max_file_bytes,
+                "maxAstNodes": max_ast_nodes,
+                "compilerMaxOldSpaceMb": 256,
+            },
+        }
+    )
+
+
+def test_real_subprocess_round_trip_empty_and_malformed_sources() -> None:
+    host = SubprocessAnalyzerHost(SubprocessHostConfig())
+
+    # 1. Valid TypeScript source
+    req = _make_request()
+    resp = asyncio.run(host.analyze(req))
+    assert resp.semantic_status == "SKIPPED"
+    assert resp.indexed_file_count == 1
+    assert any(s.name == "greet" and s.syntax_source == "TREE_SITTER" for s in resp.symbols)
+    assert all(s.semantic_source is None for s in resp.symbols)
+
+    # 2. Empty source
+    empty_req = _make_request(
+        files=[
+            {
+                "path": "src/empty.ts",
+                "objectSha": "c" * 40,
+                "language": "typescript",
+                "content": "",
+            }
+        ]
+    )
+    empty_resp = asyncio.run(host.analyze(empty_req))
+    assert empty_resp.indexed_file_count == 1
+    assert empty_resp.symbols == []
+    assert empty_resp.diagnostics == []
+
+    # 3. Malformed source recovers valid sibling while reporting diagnostics
+    mal_req = _make_request(
+        files=[
+            {
+                "path": "src/malformed.ts",
+                "objectSha": "d" * 40,
+                "language": "typescript",
+                "content": "export function ok() { return 1; }\nconst broken = ;\n",
+            }
+        ]
+    )
+    mal_resp = asyncio.run(host.analyze(mal_req))
+    assert mal_resp.indexed_file_count == 1
+    assert any(s.name == "ok" for s in mal_resp.symbols)
+    assert any(d.code == "SYNTAX_ERROR" for d in mal_resp.diagnostics)
+
+
+def test_cooperative_parser_abort_omits_partial_symbols() -> None:
+    host = SubprocessAnalyzerHost(SubprocessHostConfig())
+    many_fns = "\n".join(
+        f"export function fn{i}(x: number): number {{ return x + {i}; }}" for i in range(20)
+    )
+    req = _make_request(
+        files=[
+            {
+                "path": "src/big.ts",
+                "objectSha": "e" * 40,
+                "language": "typescript",
+                "content": many_fns,
+            }
+        ],
+        max_ast_nodes=100,
+    )
+    resp = asyncio.run(host.analyze(req))
+    assert resp.indexed_file_count == 0
+    assert resp.symbols == []
+    assert resp.module_edges == []
+    assert any(d.code == "AST_NODE_LIMIT_EXCEEDED" for d in resp.diagnostics)
+
+
+def test_hard_parent_timeout_terminates_unresponsive_child_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "hang_child.py"
+    script.write_text(
+        f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.5)
+""",
+        encoding="utf-8",
+    )
+
+    host = SubprocessAnalyzerHost(
+        SubprocessHostConfig(
+            hard_timeout_ms=250,
+            terminate_grace_ms=100,
+            command=(sys.executable, str(script)),
+        )
+    )
+    with pytest.raises(AnalyzerExecutionError) as exc_info:
+        asyncio.run(host.analyze(_make_request()))
+
+    assert exc_info.value.code == "ANALYZER_TIMEOUT"
+    assert exc_info.value.http_status == 504
+
+    if pid_file.exists():
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Verify child process is no longer alive (OSError on kill(pid, 0) on POSIX/Windows)
+        with pytest.raises(OSError):
+            os.kill(child_pid, 0)
+
+
+def test_child_crash_and_invalid_json_fail_closed() -> None:
+    crash_host = SubprocessAnalyzerHost(
+        SubprocessHostConfig(command=(sys.executable, "-c", "import sys; sys.exit(3)"))
+    )
+    with pytest.raises(AnalyzerExecutionError) as crash_exc:
+        asyncio.run(crash_host.analyze(_make_request()))
+    assert crash_exc.value.code == "ANALYZER_SUBPROCESS_FAILED"
+    assert crash_exc.value.http_status == 502
+
+    bad_json_host = SubprocessAnalyzerHost(
+        SubprocessHostConfig(command=(sys.executable, "-c", "print('{not valid json')"))
+    )
+    with pytest.raises(AnalyzerExecutionError) as json_exc:
+        asyncio.run(bad_json_host.analyze(_make_request()))
+    assert json_exc.value.code == "ANALYZER_INVALID_RESPONSE"
+    assert json_exc.value.http_status == 502
+
+
+def test_oversized_stdout_and_stderr_abort_and_kill_child() -> None:
+    stdout_spammer = SubprocessAnalyzerHost(
+        SubprocessHostConfig(
+            max_stdout_bytes=128,
+            command=(
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.write('x' * 50000); sys.stdout.flush()",
+            ),
+        )
+    )
+    with pytest.raises(AnalyzerExecutionError) as out_exc:
+        asyncio.run(stdout_spammer.analyze(_make_request()))
+    assert out_exc.value.code == "ANALYZER_OUTPUT_LIMIT_EXCEEDED"
+    assert out_exc.value.http_status == 502
+
+    stderr_spammer = SubprocessAnalyzerHost(
+        SubprocessHostConfig(
+            max_stderr_bytes=128,
+            command=(
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('e' * 50000); sys.stderr.flush()",
+            ),
+        )
+    )
+    with pytest.raises(AnalyzerExecutionError) as err_exc:
+        asyncio.run(stderr_spammer.analyze(_make_request()))
+    assert err_exc.value.code == "ANALYZER_OUTPUT_LIMIT_EXCEEDED"
+    assert err_exc.value.http_status == 502
+
+
+def test_oversized_request_rejected_before_spawning() -> None:
+    # Command would fail if spawned; proving pre-spawn rejection
+    never_spawn_cmd = (sys.executable, "-c", "import sys; sys.exit(99)")
+    host = SubprocessAnalyzerHost(
+        SubprocessHostConfig(
+            max_request_bytes=200,
+            command=never_spawn_cmd,
+        )
+    )
+    with pytest.raises(AnalyzerExecutionError) as exc_info:
+        asyncio.run(host.analyze(_make_request()))
+    assert exc_info.value.code == "ANALYZER_REQUEST_TOO_LARGE"
+    assert exc_info.value.http_status == 413
+
+
+def test_concurrency_limit_enforced_and_busy_rejection() -> None:
+    async def _run_concurrent() -> tuple[int, str]:
+        # Controlled child that writes one line to stdout and waits briefly for stdin EOF
+        child_cmd = (
+            sys.executable,
+            "-c",
+            "import sys, time; sys.stdin.read(); time.sleep(0.15); sys.exit(1)",
+        )
+        host = SubprocessAnalyzerHost(
+            SubprocessHostConfig(
+                max_concurrency=1,
+                concurrency_wait_timeout_ms=20,
+                command=child_cmd,
+            )
+        )
+        t1 = asyncio.create_task(host.analyze(_make_request()))
+        await asyncio.sleep(0.03)
+        busy_code = ""
+        try:
+            await host.analyze(_make_request())
+        except AnalyzerExecutionError as exc:
+            busy_code = exc.code
+
+        with pytest.raises(AnalyzerExecutionError):
+            await t1
+        return host.max_observed_active, busy_code
+
+    max_active, busy_code = asyncio.run(_run_concurrent())
+    assert max_active == 1
+    assert busy_code == "ANALYZER_BUSY"
+
+
+def test_environment_sanitization_strips_secrets() -> None:
+    dirty_env = {
+        "PATH": "/usr/bin",
+        "DATABASE_URL": "postgresql://secret",
+        "REDIS_URL": "redis://secret",
+        "GITHUB_TOKEN": "ghp_secret",
+        "OPENAI_API_KEY": "sk-secret",
+    }
+    clean = build_sanitized_env(base_env=dirty_env)
+    assert clean["PATH"] == "/usr/bin"
+    assert "DATABASE_URL" not in clean
+    assert "REDIS_URL" not in clean
+    assert "GITHUB_TOKEN" not in clean
+    assert "OPENAI_API_KEY" not in clean
+    assert clean["PYTHONNOUSERSITE"] == "1"
+
+
+def test_fastapi_analyze_and_health_endpoints() -> None:
+    app = create_app()
+    req_json: dict[str, Any] = json.loads(
+        (FIXTURES_DIR / "analyze-symbols-request.valid.json").read_text(encoding="utf-8")
+    )
+
+    with TestClient(app) as client:
+        health = client.get("/internal/v1/health")
+        assert health.status_code == 200
+
+        resp = client.post("/internal/v1/analyze/symbols", json=req_json)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["contractVersion"] == "v1"
+        assert body["semanticStatus"] == "SKIPPED"
+        assert body["indexedFileCount"] == 2
+        assert any(s["name"] == "main" for s in body["symbols"])
+        assert any(e["rawSpecifier"] == "./helper" for e in body["moduleEdges"])
+
+        invalid_resp = client.post("/internal/v1/analyze/symbols", json={"bad": "payload"})
+        assert invalid_resp.status_code == 422
+
+        malformed_json_resp = client.post(
+            "/internal/v1/analyze/symbols",
+            content=b"{not-json",
+            headers={"content-type": "application/json"},
+        )
+        assert malformed_json_resp.status_code == 422
+
+
+def test_http_boundary_rejects_oversized_raw_body_and_file_limits_before_spawn() -> None:
+    app = create_app(
+        host_config=SubprocessHostConfig(
+            max_request_bytes=1200,
+            max_files_per_batch=1,
+            max_file_bytes=64,
+            max_aggregate_source_bytes=100,
+            command=(sys.executable, "-c", "import sys; sys.exit(99)"),
+        )
+    )
+    with TestClient(app) as client:
+        # 1. Oversized raw HTTP body (rejected before Pydantic parsing or spawning)
+        oversized_raw = b'{"padding":"' + (b"a" * 2000) + b'"}'
+        r_raw = client.post(
+            "/internal/v1/analyze/symbols",
+            content=oversized_raw,
+            headers={"content-type": "application/json"},
+        )
+        assert r_raw.status_code == 413
+        assert r_raw.json()["error"]["code"] == "ANALYZER_REQUEST_TOO_LARGE"
+
+        # 2. Excessive individual source file size (65 > max_file_bytes=64)
+        req_big_file = _make_request(
+            files=[
+                {
+                    "path": "src/a.ts",
+                    "objectSha": "a" * 40,
+                    "language": "typescript",
+                    "content": "x" * 65,
+                }
+            ]
+        ).model_dump(mode="json", by_alias=True)
+        r_file = client.post("/internal/v1/analyze/symbols", json=req_big_file)
+        assert r_file.status_code == 413
+        assert r_file.json()["error"]["code"] == "ANALYZER_REQUEST_TOO_LARGE"
+
+        # 3. Excessive file count (2 > max_files_per_batch=1)
+        req_many = _make_request(
+            files=[
+                {
+                    "path": "src/a.ts",
+                    "objectSha": "a" * 40,
+                    "language": "typescript",
+                    "content": "a",
+                },
+                {
+                    "path": "src/b.ts",
+                    "objectSha": "b" * 40,
+                    "language": "typescript",
+                    "content": "b",
+                },
+            ]
+        ).model_dump(mode="json", by_alias=True)
+        r_many = client.post("/internal/v1/analyze/symbols", json=req_many)
+        assert r_many.status_code == 413
+        assert r_many.json()["error"]["code"] == "ANALYZER_REQUEST_TOO_LARGE"
+
+
+def test_parent_cancellation_terminates_running_child_without_orphan(tmp_path: Path) -> None:
+    pid_file = tmp_path / "cancel_child.pid"
+    script = tmp_path / "cancel_child.py"
+    script.write_text(
+        f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.5)
+""",
+        encoding="utf-8",
+    )
+
+    async def _run_and_cancel() -> None:
+        host = SubprocessAnalyzerHost(
+            SubprocessHostConfig(
+                hard_timeout_ms=10_000,
+                terminate_grace_ms=100,
+                command=(sys.executable, str(script)),
+            )
+        )
+        task = asyncio.create_task(host.analyze(_make_request()))
+        for _ in range(50):
+            if pid_file.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert pid_file.exists()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert host.active_count == 0
+
+    asyncio.run(_run_and_cancel())
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(OSError):
+        os.kill(child_pid, 0)

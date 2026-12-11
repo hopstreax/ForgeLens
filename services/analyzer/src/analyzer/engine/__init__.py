@@ -17,9 +17,19 @@ from analyzer.engine.limits import (
     make_chunked_reader,
     parse_with_budget,
 )
+from analyzer.engine.parser_runner import build_version_info, run_analysis_batch
+from analyzer.engine.subprocess_host import (
+    AnalyzerExecutionError,
+    AnalyzerFailureCode,
+    SubprocessAnalyzerHost,
+    SubprocessHostConfig,
+    build_sanitized_env,
+)
 from analyzer.engine.symbol_extractor import SymbolExtractionResult, extract_symbols
 
 __all__ = [
+    "AnalyzerExecutionError",
+    "AnalyzerFailureCode",
     "AstVisitor",
     "BudgetExceededReason",
     "CoordinateError",
@@ -34,11 +44,16 @@ __all__ = [
     "ResourceBudget",
     "SourcePosition",
     "SourceSpan",
+    "SubprocessAnalyzerHost",
+    "SubprocessHostConfig",
     "SymbolExtractionResult",
     "WalkResult",
+    "build_sanitized_env",
+    "build_version_info",
     "extract_module_edges",
     "extract_symbols",
     "make_chunked_reader",
     "parse_with_budget",
+    "run_analysis_batch",
     "walk_tree_iterative",
 ]
