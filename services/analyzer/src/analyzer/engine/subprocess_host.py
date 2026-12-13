@@ -1,5 +1,5 @@
 import asyncio
-import contextlib
+import logging
 import os
 import sys
 import tempfile
@@ -67,6 +67,9 @@ _ALLOWED_SYSTEM_ENV_KEYS = (
     "LANG",
     "LC_ALL",
 )
+
+
+_logger = logging.getLogger("analyzer.subprocess_host")
 
 
 def build_sanitized_env(
@@ -175,15 +178,24 @@ class SubprocessAnalyzerHost:
                         target,
                         grace_ms=self._config.terminate_grace_ms,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.warning("Orphan analyzer cleanup error: %s", exc)
             finally:
-                with contextlib.suppress(Exception):
+                try:
                     restricted_cwd.cleanup()
+                except Exception as exc:
+                    _logger.warning("Temporary directory cleanup error: %s", exc)
+
+        def _on_cleanup_done(done_task: asyncio.Task[None]) -> None:
+            self._cleanup_tasks.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    _logger.warning("Unexpected cleanup task failure: %s", exc)
 
         task = asyncio.create_task(_reap())
         self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+        task.add_done_callback(_on_cleanup_done)
 
     @property
     def config(self) -> SubprocessHostConfig:
@@ -244,15 +256,6 @@ class SubprocessAnalyzerHost:
 
         payload_bytes = request.model_dump_json(by_alias=True).encode("utf-8")
         if len(payload_bytes) > self._config.max_request_bytes:
-            if len(request.files) == 1 and config_bytes < self._config.max_request_bytes // 2:
-                raise AnalyzerExecutionError(
-                    "ANALYZER_FILE_TOO_LARGE",
-                    (
-                        f"Single-file request size {len(payload_bytes)} exceeds limit "
-                        f"{self._config.max_request_bytes}"
-                    ),
-                    http_status=413,
-                )
             raise AnalyzerExecutionError(
                 "ANALYZER_REQUEST_TOO_LARGE",
                 (

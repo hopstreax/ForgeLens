@@ -573,3 +573,55 @@ while True:
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
     with pytest.raises(OSError):
         os.kill(child_pid, 0)
+
+
+def test_single_small_file_exceeding_request_envelope_returns_request_too_large() -> None:
+    host = SubprocessAnalyzerHost(
+        SubprocessHostConfig(
+            max_file_bytes=10_000,
+            max_aggregate_source_bytes=10_000,
+            max_request_bytes=300,
+            command=(sys.executable, "-c", "import sys; sys.exit(99)"),
+        )
+    )
+    req = _make_request(
+        files=[
+            {
+                "path": "src/small.ts",
+                "objectSha": "a" * 40,
+                "language": "typescript",
+                "content": "export const x = 1;",
+            }
+        ]
+    )
+    with pytest.raises(AnalyzerExecutionError) as exc_info:
+        asyncio.run(host.analyze(req))
+    assert exc_info.value.code == "ANALYZER_REQUEST_TOO_LARGE"
+    assert exc_info.value.http_status == 413
+
+
+def test_orphan_cleanup_task_handles_failures_and_clears_strong_ref() -> None:
+    class _FailingTempDir:
+        name = "unused"
+
+        def cleanup(self) -> None:
+            raise OSError("simulated cleanup failure")
+
+    async def _exercise() -> None:
+        host = SubprocessAnalyzerHost(SubprocessHostConfig())
+
+        async def _failing_spawn() -> asyncio.subprocess.Process:
+            raise RuntimeError("simulated spawn failure")
+
+        spawn_task = asyncio.create_task(_failing_spawn())
+        host._schedule_orphan_cleanup(
+            spawn_task,
+            None,
+            _FailingTempDir(),  # type: ignore[arg-type]
+        )
+        assert len(host._cleanup_tasks) == 1
+        pending = list(host._cleanup_tasks)
+        await asyncio.gather(*pending)
+        assert len(host._cleanup_tasks) == 0
+
+    asyncio.run(_exercise())
