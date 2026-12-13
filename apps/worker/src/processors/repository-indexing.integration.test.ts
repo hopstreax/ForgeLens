@@ -18,7 +18,8 @@ import { findVisibleCompletedIndex, processRepositoryIndexing } from './reposito
 import { processRepositoryInventory } from './repository-inventory.js';
 
 const DB_URL =
-  process.env['DATABASE_URL'] ?? 'postgresql://forgelens:forgelens@localhost:5432/forgelens';
+  process.env['DATABASE_URL'] ??
+  'postgresql://forgelens:forgelens_local_dev@127.0.0.1:5432/forgelens?schema=public';
 const logger = createLogger({ service: 'worker-int-test', level: 'silent', env: 'test' });
 const VERSION_HASH = 'a'.repeat(64);
 const COMMIT_SHA = 'b'.repeat(40);
