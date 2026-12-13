@@ -104,15 +104,100 @@ enum IndexingStatus {
   CANCELLED
 }
 
+enum IndexSemanticStatus {
+  FULL
+  DEGRADED
+  SKIPPED
+}
+
+enum IndexBatchStatus {
+  COMPLETED
+}
+
+enum IndexFileOutcomeStatus {
+  INDEXED
+  ABORTED
+  SKIPPED_UNSUPPORTED
+  SKIPPED_ENCODING
+  FAILED_BLOB
+}
+
+enum SupportedSourceLanguage {
+  typescript
+  tsx
+  javascript
+  jsx
+}
+
+enum SymbolKind {
+  FUNCTION
+  CLASS
+  METHOD
+  INTERFACE
+  TYPE_ALIAS
+  ENUM
+  ENUM_MEMBER
+  VARIABLE
+  CONSTANT
+  NAMESPACE
+  PROPERTY
+}
+
+enum SymbolVisibility {
+  PUBLIC
+  PROTECTED
+  PRIVATE
+  INTERNAL
+}
+
+enum SyntaxSource {
+  TREE_SITTER
+}
+
+enum SemanticSource {
+  TS_COMPILER_API
+}
+
+enum ModuleEdgeKind {
+  STATIC_IMPORT
+  NAMED_IMPORT
+  DEFAULT_IMPORT
+  NAMESPACE_IMPORT
+  RE_EXPORT
+  EXPORT_DECLARATION
+  DYNAMIC_IMPORT
+  COMMONJS_REQUIRE
+}
+
+enum ModuleResolutionStatus {
+  RESOLVED_INTERNAL
+  EXTERNAL_PACKAGE
+  UNRESOLVED
+  DYNAMIC_EXPRESSION
+  NOT_APPLICABLE
+}
+
+enum DiagnosticSeverity {
+  ERROR
+  WARNING
+  INFO
+}
+
+enum DiagnosticSource {
+  TREE_SITTER
+  TS_COMPILER_API
+  READER
+}
+
 /// Registered Git repository tracked by ForgeLens.
 model Repository {
-  id            String               @id @default(uuid())
-  canonicalUrl  String               @unique @map("canonical_url")
+  id            String                @id @default(uuid())
+  canonicalUrl  String                @unique @map("canonical_url")
   provider      RepositoryProvider
   owner         String
   name          String
-  defaultBranch String?              @map("default_branch")
-  status        RepositoryStatus     @default(ACTIVE)
+  defaultBranch String?               @map("default_branch")
+  status        RepositoryStatus      @default(ACTIVE)
   createdAt     DateTime              @default(now()) @map("created_at")
   updatedAt     DateTime              @updatedAt @map("updated_at")
   revisions     RepositoryRevision[]
@@ -155,26 +240,26 @@ model RepositoryRevision {
 /// Asynchronous ingestion request/lifecycle for a repository and requested ref.
 /// Separate from RepositoryRevision so mutable branch/tag refs never weaken commit immutability.
 model RepositoryIngestion {
-  id                String              @id @default(uuid())
-  repositoryId      String              @map("repository_id")
-  repository        Repository          @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  revisionId        String?             @map("revision_id")
-  revision          RepositoryRevision? @relation(fields: [revisionId], references: [id], onDelete: SetNull)
-  requestedRef      String              @map("requested_ref")
-  idempotencyKey    String?             @map("idempotency_key")
+  id                String                   @id @default(uuid())
+  repositoryId      String                   @map("repository_id")
+  repository        Repository               @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  revisionId        String?                  @map("revision_id")
+  revision          RepositoryRevision?      @relation(fields: [revisionId], references: [id], onDelete: SetNull)
+  requestedRef      String                   @map("requested_ref")
+  idempotencyKey    String?                  @map("idempotency_key")
   status            IngestionStatus          @default(QUEUED)
   executionStage    IngestionExecutionStage? @map("execution_stage")
   attemptCount      Int                      @default(0) @map("attempt_count")
-  generation        Int                 @default(1)
-  claimToken        String?             @map("claim_token")
-  leaseExpiresAt    DateTime?           @map("lease_expires_at")
-  errorCode         String?             @map("error_code")
-  errorMessage      String?             @map("error_message")
-  placeholderResult Json?               @map("placeholder_result")
-  startedAt         DateTime?           @map("started_at")
-  completedAt       DateTime?           @map("completed_at")
-  createdAt         DateTime            @default(now()) @map("created_at")
-  updatedAt         DateTime            @updatedAt @map("updated_at")
+  generation        Int                      @default(1)
+  claimToken        String?                  @map("claim_token")
+  leaseExpiresAt    DateTime?                @map("lease_expires_at")
+  errorCode         String?                  @map("error_code")
+  errorMessage      String?                  @map("error_message")
+  placeholderResult Json?                    @map("placeholder_result")
+  startedAt         DateTime?                @map("started_at")
+  completedAt       DateTime?                @map("completed_at")
+  createdAt         DateTime                 @default(now()) @map("created_at")
+  updatedAt         DateTime                 @updatedAt @map("updated_at")
 
   @@unique([repositoryId, idempotencyKey])
   @@index([repositoryId, requestedRef, status])
@@ -184,22 +269,22 @@ model RepositoryIngestion {
 
 /// Transactional outbox table for reliable PostgreSQL-to-Redis/BullMQ event publication.
 model OutboxEvent {
-  id            String       @id @default(uuid())
-  eventType     String       @map("event_type")
-  aggregateType String       @map("aggregate_type")
-  aggregateId   String       @map("aggregate_id")
-  payload       Json
-  status        OutboxStatus @default(PENDING)
+  id             String       @id @default(uuid())
+  eventType      String       @map("event_type")
+  aggregateType  String       @map("aggregate_type")
+  aggregateId    String       @map("aggregate_id")
+  payload        Json
+  status         OutboxStatus @default(PENDING)
   attemptCount   Int          @default(0) @map("attempt_count")
   availableAt    DateTime     @default(dbgenerated("NOW()")) @map("available_at")
   publishedAt    DateTime?    @map("published_at")
-  claimedAt     DateTime?    @map("claimed_at")
-  claimedBy     String?      @map("claimed_by")
-  claimToken    String?      @map("claim_token")
-  leaseExpiresAt DateTime?   @map("lease_expires_at")
-  lastError     String?      @map("last_error")
-  createdAt     DateTime     @default(now()) @map("created_at")
-  updatedAt     DateTime     @updatedAt @map("updated_at")
+  claimedAt      DateTime?    @map("claimed_at")
+  claimedBy      String?      @map("claimed_by")
+  claimToken     String?      @map("claim_token")
+  leaseExpiresAt DateTime?    @map("lease_expires_at")
+  lastError      String?      @map("last_error")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
 
   @@index([status, availableAt, createdAt])
   @@index([aggregateType, aggregateId])
@@ -208,22 +293,175 @@ model OutboxEvent {
 
 /// Deterministic indexing metadata for a specific commit revision and analyzer version.
 model RepositoryIndex {
-  id              String             @id @default(uuid())
-  revisionId      String             @map("revision_id")
-  revision        RepositoryRevision @relation(fields: [revisionId], references: [id], onDelete: Cascade)
-  analyzerVersion String             @map("analyzer_version")
-  idempotencyKey  String             @unique @map("idempotency_key")
-  status          IndexingStatus     @default(PENDING)
-  errorCode       String?            @map("error_code")
-  errorMessage    String?            @map("error_message")
-  startedAt       DateTime?          @map("started_at")
-  completedAt     DateTime?          @map("completed_at")
-  createdAt       DateTime           @default(now()) @map("created_at")
-  updatedAt       DateTime           @updatedAt @map("updated_at")
+  id                    String                       @id @default(uuid())
+  revisionId            String                       @map("revision_id")
+  revision              RepositoryRevision           @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  inventoryId           String                       @map("inventory_id")
+  inventory             RepositoryInventory          @relation(fields: [inventoryId, revisionId], references: [id, revisionId], onDelete: Cascade)
+  analyzerVersion       String                       @map("analyzer_version")
+  idempotencyKey        String                       @unique @map("idempotency_key")
+  status                IndexingStatus               @default(PENDING)
+  generation            Int                          @default(1)
+  attemptCount          Int                          @default(0) @map("attempt_count")
+  claimToken            String?                      @map("claim_token")
+  leaseExpiresAt        DateTime?                    @map("lease_expires_at")
+  effectiveVersionHash  String?                      @map("effective_version_hash") @db.VarChar(64)
+  semanticStatus        IndexSemanticStatus?         @map("semantic_status")
+  semanticFailureReason String?                      @map("semantic_failure_reason")
+  eligibleFileCount     Int                          @default(0) @map("eligible_file_count")
+  indexedFileCount      Int                          @default(0) @map("indexed_file_count")
+  abortedFileCount      Int                          @default(0) @map("aborted_file_count")
+  skippedFileCount      Int                          @default(0) @map("skipped_file_count")
+  symbolCount           Int                          @default(0) @map("symbol_count")
+  edgeCount             Int                          @default(0) @map("edge_count")
+  diagnosticCount       Int                          @default(0) @map("diagnostic_count")
+  durationMs            Int?                         @map("duration_ms")
+  errorCode             String?                      @map("error_code")
+  errorMessage          String?                      @map("error_message")
+  startedAt             DateTime?                    @map("started_at")
+  completedAt           DateTime?                    @map("completed_at")
+  createdAt             DateTime                     @default(now()) @map("created_at")
+  updatedAt             DateTime                     @updatedAt @map("updated_at")
+  batches               RepositoryIndexBatch[]
+  symbols               RepositorySymbol[]
+  moduleEdges           RepositoryModuleEdge[]
+  fileOutcomes          RepositoryIndexFileOutcome[]
+  diagnostics           RepositoryIndexDiagnostic[]
 
   @@unique([revisionId, analyzerVersion])
   @@index([revisionId, status])
+  @@index([status, leaseExpiresAt])
   @@map("repository_indexes")
+}
+
+/// Explicit batch completion ledger for idempotent generation-scoped indexing persistence.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositoryIndexBatch {
+  id              String           @id @default(uuid())
+  indexId         String           @map("index_id")
+  index           RepositoryIndex  @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation      Int
+  batchIndex      Int              @map("batch_index")
+  batchDigest     String           @map("batch_digest") @db.VarChar(64)
+  fileCount       Int              @default(0) @map("file_count")
+  symbolCount     Int              @default(0) @map("symbol_count")
+  edgeCount       Int              @default(0) @map("edge_count")
+  diagnosticCount Int              @default(0) @map("diagnostic_count")
+  status          IndexBatchStatus @default(COMPLETED)
+  createdAt       DateTime         @default(now()) @map("created_at")
+
+  @@unique([indexId, generation, batchIndex])
+  @@index([indexId, generation])
+  @@map("repository_index_batches")
+}
+
+/// Extracted symbol scoped to a RepositoryIndex generation.
+/// Inherits revisionId and analyzerVersion through RepositoryIndex.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositorySymbol {
+  id                 String                  @id @default(uuid())
+  indexId            String                  @map("index_id")
+  index              RepositoryIndex         @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation         Int
+  symbolId           String                  @map("symbol_id") @db.VarChar(64)
+  filePath           String                  @map("file_path")
+  name               String
+  fullyQualifiedName String?                 @map("fully_qualified_name")
+  kind               SymbolKind
+  visibility         SymbolVisibility?
+  isExported         Boolean                 @default(false) @map("is_exported")
+  isDefaultExport    Boolean                 @default(false) @map("is_default_export")
+  parentSymbolId     String?                 @map("parent_symbol_id") @db.VarChar(64)
+  parentSymbol       RepositorySymbol?       @relation("SymbolParent", fields: [indexId, generation, parentSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  children           RepositorySymbol[]      @relation("SymbolParent")
+  overloadIndex      Int                     @map("overload_index")
+  signature          String?
+  parametersJson     Json                    @map("parameters_json")
+  returnType         String?                 @map("return_type")
+  startLine          Int                     @map("start_line")
+  startColumn        Int                     @map("start_column")
+  endLine            Int                     @map("end_line")
+  endColumn          Int                     @map("end_column")
+  language           SupportedSourceLanguage
+  syntaxSource       SyntaxSource            @map("syntax_source")
+  semanticSource     SemanticSource?         @map("semantic_source")
+  createdAt          DateTime                @default(now()) @map("created_at")
+
+  @@unique([indexId, generation, symbolId])
+  @@index([indexId, generation, filePath])
+  @@index([indexId, generation, name])
+  @@index([indexId, generation, parentSymbolId])
+  @@map("repository_symbols")
+}
+
+/// Extracted module import/export edge scoped to a RepositoryIndex generation.
+/// Inherits revisionId and analyzerVersion through RepositoryIndex.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositoryModuleEdge {
+  id                 String                 @id @default(uuid())
+  indexId            String                 @map("index_id")
+  index              RepositoryIndex        @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation         Int
+  edgeKind           ModuleEdgeKind         @map("edge_kind")
+  sourcePath         String                 @map("source_path")
+  rawSpecifier       String?                @map("raw_specifier")
+  importedNames      String[]               @map("imported_names")
+  resolutionStatus   ModuleResolutionStatus @map("resolution_status")
+  resolvedTargetPath String?                @map("resolved_target_path")
+  startLine          Int                    @map("start_line")
+  startColumn        Int                    @map("start_column")
+  endLine            Int                    @map("end_line")
+  endColumn          Int                    @map("end_column")
+  syntaxSource       SyntaxSource           @map("syntax_source")
+  semanticSource     SemanticSource?        @map("semantic_source")
+  createdAt          DateTime               @default(now()) @map("created_at")
+
+  @@index([indexId, generation, sourcePath])
+  @@index([indexId, generation, resolvedTargetPath])
+  @@map("repository_module_edges")
+}
+
+/// Per-file indexing disposition scoped to a RepositoryIndex generation.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositoryIndexFileOutcome {
+  id              String                   @id @default(uuid())
+  indexId         String                   @map("index_id")
+  index           RepositoryIndex          @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation      Int
+  path            String
+  objectSha       String                   @map("object_sha") @db.VarChar(64)
+  language        SupportedSourceLanguage?
+  status          IndexFileOutcomeStatus
+  symbolCount     Int                      @default(0) @map("symbol_count")
+  edgeCount       Int                      @default(0) @map("edge_count")
+  diagnosticCount Int                      @default(0) @map("diagnostic_count")
+  errorCode       String?                  @map("error_code")
+  errorMessage    String?                  @map("error_message")
+  createdAt       DateTime                 @default(now()) @map("created_at")
+
+  @@unique([indexId, generation, path])
+  @@index([indexId, generation, status])
+  @@map("repository_index_file_outcomes")
+}
+
+/// File-level or parse diagnostic scoped to a RepositoryIndex generation.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositoryIndexDiagnostic {
+  id          String             @id @default(uuid())
+  indexId     String             @map("index_id")
+  index       RepositoryIndex    @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation  Int
+  filePath    String             @map("file_path")
+  severity    DiagnosticSeverity
+  code        String
+  message     String
+  startLine   Int?               @map("start_line")
+  startColumn Int?               @map("start_column")
+  source      DiagnosticSource
+  createdAt   DateTime           @default(now()) @map("created_at")
+
+  @@index([indexId, generation, filePath])
+  @@map("repository_index_diagnostics")
 }
 
 /// Immutable bare Git snapshot metadata anchored to a RepositoryRevision.
@@ -268,7 +506,9 @@ model RepositoryInventory {
   createdAt          DateTime                  @default(now()) @map("created_at")
   updatedAt          DateTime                  @updatedAt @map("updated_at")
   files              RepositoryInventoryFile[]
+  indexes            RepositoryIndex[]
 
+  @@unique([id, revisionId])
   @@unique([revisionId, inventoryVersion])
   @@index([revisionId, status])
   @@index([status, leaseExpiresAt])
