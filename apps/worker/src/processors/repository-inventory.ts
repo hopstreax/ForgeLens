@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { UnrecoverableError, type Job } from 'bullmq';
-import { RepositoryInventoryJobPayloadSchema } from '@forgelens/contracts';
+import {
+  DEFAULT_ANALYZER_VERSION,
+  INDEXING_CONTRACT_VERSION,
+  OUTBOX_EVENT_INDEXING_REQUESTED,
+  OutboxIndexingRequestedPayloadSchema,
+  RepositoryInventoryJobPayloadSchema,
+} from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
 import { GitExecutionError } from '../git/git-exec.js';
@@ -22,6 +28,8 @@ export interface InventoryWorkerConfig {
   gitMaxSnapshotBytes: number;
   leaseMs: number;
   batchSize: number;
+  enableAutoIndexing?: boolean;
+  analyzerVersion?: string;
 }
 
 export const DEFAULT_INVENTORY_WORKER_CONFIG: InventoryWorkerConfig = {
@@ -34,6 +42,8 @@ export const DEFAULT_INVENTORY_WORKER_CONFIG: InventoryWorkerConfig = {
   gitMaxSnapshotBytes: 268_435_456,
   leaseMs: 60_000,
   batchSize: 500,
+  enableAutoIndexing: true,
+  analyzerVersion: DEFAULT_ANALYZER_VERSION,
 };
 
 export interface ProcessInventoryOutcome {
@@ -489,6 +499,96 @@ export async function processRepositoryInventory(
             generation: { not: payload.generation },
           },
         });
+
+        // Atomically create or reuse RepositoryIndex + OutboxEvent when auto-indexing is enabled.
+        // If a COMPLETED index already exists, reuse it conservatively (even if analyzer is offline).
+        // If none exists, enqueue durably via outbox without requiring analyzer availability here.
+        const enableAutoIndexing = config.enableAutoIndexing ?? true;
+        const analyzerVersion = config.analyzerVersion ?? DEFAULT_ANALYZER_VERSION;
+        if (enableAutoIndexing && tx.repositoryIndex && tx.outboxEvent) {
+          const indexIdempotencyKey = `${payload.revisionId}:${analyzerVersion}`;
+          const existingIndex = await tx.repositoryIndex.findUnique({
+            where: { idempotencyKey: indexIdempotencyKey },
+          });
+
+          if (!existingIndex) {
+            const createdIndex = await tx.repositoryIndex.create({
+              data: {
+                revisionId: payload.revisionId,
+                inventoryId: payload.inventoryId,
+                analyzerVersion,
+                idempotencyKey: indexIdempotencyKey,
+                status: 'QUEUED',
+                generation: 1,
+                eligibleFileCount: eligibleCount,
+              },
+            });
+
+            const indexPayload = OutboxIndexingRequestedPayloadSchema.parse({
+              schemaVersion: INDEXING_CONTRACT_VERSION,
+              indexId: createdIndex.id,
+              inventoryId: payload.inventoryId,
+              revisionId: payload.revisionId,
+              repositoryId: payload.repositoryId,
+              commitSha: payload.commitSha,
+              analyzerVersion,
+              generation: createdIndex.generation,
+            });
+
+            await tx.outboxEvent.create({
+              data: {
+                eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
+                aggregateType: 'RepositoryIndex',
+                aggregateId: createdIndex.id,
+                payload: indexPayload,
+                status: 'PENDING',
+              },
+            });
+          } else if (existingIndex.status === 'FAILED') {
+            const nextGen = existingIndex.generation + 1;
+            const retried = await tx.repositoryIndex.updateMany({
+              where: {
+                id: existingIndex.id,
+                status: 'FAILED',
+                generation: existingIndex.generation,
+              },
+              data: {
+                inventoryId: payload.inventoryId,
+                status: 'QUEUED',
+                generation: nextGen,
+                claimToken: null,
+                leaseExpiresAt: null,
+                effectiveVersionHash: null,
+                eligibleFileCount: eligibleCount,
+                errorCode: null,
+                errorMessage: null,
+              },
+            });
+
+            if (retried.count === 1) {
+              const indexPayload = OutboxIndexingRequestedPayloadSchema.parse({
+                schemaVersion: INDEXING_CONTRACT_VERSION,
+                indexId: existingIndex.id,
+                inventoryId: payload.inventoryId,
+                revisionId: payload.revisionId,
+                repositoryId: payload.repositoryId,
+                commitSha: payload.commitSha,
+                analyzerVersion,
+                generation: nextGen,
+              });
+
+              await tx.outboxEvent.create({
+                data: {
+                  eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
+                  aggregateType: 'RepositoryIndex',
+                  aggregateId: existingIndex.id,
+                  payload: indexPayload,
+                  status: 'PENDING',
+                },
+              });
+            }
+          }
+        }
       });
       finalized = true;
     } catch (txErr) {

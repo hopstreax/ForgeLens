@@ -1,7 +1,17 @@
 import { Worker, type ConnectionOptions } from 'bullmq';
-import { REPOSITORY_INGESTION_QUEUE, REPOSITORY_INVENTORY_QUEUE } from '@forgelens/contracts';
+import {
+  REPOSITORY_INDEXING_QUEUE,
+  REPOSITORY_INGESTION_QUEUE,
+  REPOSITORY_INVENTORY_QUEUE,
+} from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
+import {
+  DEFAULT_INDEXING_WORKER_CONFIG,
+  type IndexingAnalyzerPort,
+  type IndexingWorkerConfig,
+  processRepositoryIndexing,
+} from '../processors/repository-indexing.js';
 import {
   DEFAULT_INGESTION_WORKER_CONFIG,
   type IngestionWorkerConfig,
@@ -23,6 +33,9 @@ export function registerWorkers(
   concurrency = 1,
   ingestionConfig: IngestionWorkerConfig = DEFAULT_INGESTION_WORKER_CONFIG,
   inventoryConfig: InventoryWorkerConfig = DEFAULT_INVENTORY_WORKER_CONFIG,
+  indexingConfig: IndexingWorkerConfig = DEFAULT_INDEXING_WORKER_CONFIG,
+  analyzerClient?: IndexingAnalyzerPort,
+  shutdownSignal?: AbortSignal,
 ): Worker[] {
   const systemPingWorker = new Worker<SystemPingPayload>(
     SYSTEM_PING_QUEUE,
@@ -51,10 +64,25 @@ export function registerWorkers(
     },
   );
 
+  const indexingWorker = new Worker(
+    REPOSITORY_INDEXING_QUEUE,
+    async (job) =>
+      processRepositoryIndexing(job, prisma, logger, {
+        config: indexingConfig,
+        ...(shutdownSignal ? { shutdownSignal } : {}),
+        ...(analyzerClient ? { deps: { analyzerClient } } : {}),
+      }),
+    {
+      connection,
+      concurrency,
+    },
+  );
+
   for (const [queueName, worker] of [
     [SYSTEM_PING_QUEUE, systemPingWorker],
     [REPOSITORY_INGESTION_QUEUE, ingestionWorker],
     [REPOSITORY_INVENTORY_QUEUE, inventoryWorker],
+    [REPOSITORY_INDEXING_QUEUE, indexingWorker],
   ] as const) {
     worker.on('failed', (job, err) => {
       logger.error({ jobId: job?.id, queue: queueName, err: err.message }, 'Worker job failed');
@@ -65,5 +93,5 @@ export function registerWorkers(
     });
   }
 
-  return [systemPingWorker, ingestionWorker, inventoryWorker];
+  return [systemPingWorker, ingestionWorker, inventoryWorker, indexingWorker];
 }

@@ -60,6 +60,25 @@ export const WorkerEnvSchema = z
     INDEXING_VERSION_CACHE_TTL_MS: z.coerce.number().int().min(1000).max(600000).default(60000),
     INDEXING_BATCH_MAX_FILES: z.coerce.number().int().min(1).max(500).default(50),
     INDEXING_BATCH_MAX_BYTES: z.coerce.number().int().min(4096).max(52428800).default(2097152),
+    ENABLE_AUTO_INDEXING: z
+      .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+      .transform((val) => val === true || val === 'true' || val === '1')
+      .default(true),
+    INDEXING_ANALYZER_VERSION: z
+      .string()
+      .regex(/^\d+\.\d+\.\d+$/)
+      .default('0.1.0'),
+    INDEXING_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600000).default(120000),
+    INDEXING_PARSE_TIMEOUT_MS: z.coerce.number().int().min(100).max(300000).default(5000),
+    INDEXING_COMPILER_TIMEOUT_MS: z.coerce.number().int().min(100).max(300000).default(5000),
+    INDEXING_MAX_FILE_BYTES: z.coerce.number().int().min(1024).max(52428800).default(1048576),
+    INDEXING_MAX_AST_NODES: z.coerce.number().int().min(100).max(10000000).default(500000),
+    INDEXING_COMPILER_MAX_OLD_SPACE_MB: z.coerce.number().int().min(64).max(4096).default(256),
+    INDEXING_ENABLE_COMPILER_ENRICHMENT: z
+      .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+      .transform((val) => val === true || val === 'true' || val === '1')
+      .default(false),
+    INDEXING_CLEANUP_BATCH_SIZE: z.coerce.number().int().min(10).max(5000).default(500),
   })
   .superRefine((val, ctx) => {
     if (

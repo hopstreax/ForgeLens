@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { Queue } from 'bullmq';
 import {
+  OUTBOX_EVENT_INDEXING_REQUESTED,
   OUTBOX_EVENT_INGESTION_REQUESTED,
   OUTBOX_EVENT_INVENTORY_REQUESTED,
+  OutboxIndexingRequestedPayloadSchema,
   OutboxIngestionRequestedPayloadSchema,
   OutboxInventoryRequestedPayloadSchema,
+  RepositoryIndexingJobPayloadSchema,
   RepositoryIngestionJobPayloadSchema,
   RepositoryInventoryJobPayloadSchema,
 } from '@forgelens/contracts';
@@ -51,6 +54,8 @@ export interface OutboxStore {
     availableAt: Date;
     lastError: string;
   }): Promise<boolean>;
+  /** Optional check to prevent stale indexing outbox events from enqueuing old generations. */
+  isIndexingGenerationCurrent?(indexId: string, generation: number): Promise<boolean>;
 }
 
 export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
@@ -144,6 +149,19 @@ export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
       });
       return updated.count === 1;
     },
+
+    async isIndexingGenerationCurrent(indexId, generation) {
+      const row = await prisma.repositoryIndex.findUnique({
+        where: { id: indexId },
+        select: { generation: true, status: true },
+      });
+      if (!row) {
+        return false;
+      }
+      return (
+        row.generation === generation && row.status !== 'COMPLETED' && row.status !== 'CANCELLED'
+      );
+    },
   };
 }
 
@@ -155,11 +173,16 @@ export function buildInventoryJobId(inventoryId: string, generation: number): st
   return `inventory-${inventoryId}-gen-${generation}`;
 }
 
+export function buildIndexingJobId(indexId: string, generation: number): string {
+  return `index-${indexId}-gen-${generation}`;
+}
+
 export type OutboxQueues =
   | Pick<Queue, 'add'>
   | {
       ingestion: Pick<Queue, 'add'>;
       inventory?: Pick<Queue, 'add'>;
+      indexing?: Pick<Queue, 'add'>;
     };
 
 export function computeOutboxBackoffMs(attemptCount: number): number {
@@ -179,6 +202,7 @@ export async function dispatchOutboxBatch(
 
   const ingestionQueue = 'add' in queues ? queues : queues.ingestion;
   const inventoryQueue = 'add' in queues ? queues : (queues.inventory ?? queues.ingestion);
+  const indexingQueue = 'add' in queues ? queues : (queues.indexing ?? queues.ingestion);
 
   const events = await store.claimPending({ dispatcherId, batchSize, leaseSeconds });
   let published = 0;
@@ -212,6 +236,44 @@ export async function dispatchOutboxBatch(
         jobId = buildInventoryJobId(parsed.inventoryId, parsed.generation);
 
         await inventoryQueue.add(OUTBOX_EVENT_INVENTORY_REQUESTED, jobPayload, {
+          jobId,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 1000 },
+          removeOnComplete: { count: 100 },
+          removeOnFail: { count: 100 },
+        });
+      } else if (event.eventType === OUTBOX_EVENT_INDEXING_REQUESTED) {
+        const parsed = OutboxIndexingRequestedPayloadSchema.parse(event.payload);
+        if (store.isIndexingGenerationCurrent) {
+          const isCurrent = await store.isIndexingGenerationCurrent(
+            parsed.indexId,
+            parsed.generation,
+          );
+          if (!isCurrent) {
+            const finalized = await store.markPublished({
+              id: event.id,
+              claimToken: event.claimToken,
+            });
+            staleFenced += 1;
+            logger.warn(
+              {
+                eventId: event.id,
+                indexId: parsed.indexId,
+                generation: parsed.generation,
+                finalized,
+              },
+              'Skipped stale indexing outbox event without enqueuing BullMQ job',
+            );
+            continue;
+          }
+        }
+        const jobPayload = RepositoryIndexingJobPayloadSchema.parse({
+          ...parsed,
+          outboxEventId: event.id,
+        });
+        jobId = buildIndexingJobId(parsed.indexId, parsed.generation);
+
+        await indexingQueue.add(OUTBOX_EVENT_INDEXING_REQUESTED, jobPayload, {
           jobId,
           attempts: 3,
           backoff: { type: 'exponential', delay: 1000 },

@@ -133,7 +133,7 @@ describe('Deterministic local bare Git repository enumeration & output limits', 
   }, 30_000);
 
   afterAll(async () => {
-    await fs.rm(tmpRoot, { recursive: true, force: true });
+    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it('enumerates files, symlinks, and submodules from bare repo without checkout', async () => {

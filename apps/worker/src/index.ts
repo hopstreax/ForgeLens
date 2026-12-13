@@ -1,10 +1,15 @@
 import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { WorkerEnvSchema, parseEnv } from '@forgelens/config';
-import { REPOSITORY_INGESTION_QUEUE, REPOSITORY_INVENTORY_QUEUE } from '@forgelens/contracts';
+import {
+  REPOSITORY_INDEXING_QUEUE,
+  REPOSITORY_INGESTION_QUEUE,
+  REPOSITORY_INVENTORY_QUEUE,
+} from '@forgelens/contracts';
 import { createPrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
 import { createHealthServer } from './health.js';
+import { AnalyzerClient } from './indexing/analyzer-client.js';
 import { createPrismaOutboxStore, OutboxDispatcher } from './outbox/dispatcher.js';
 import { LeaseRecoverySweeper } from './outbox/recovery.js';
 import { registerWorkers } from './queues/registry.js';
@@ -36,14 +41,27 @@ async function main(): Promise<void> {
   const inventoryQueue = new Queue(REPOSITORY_INVENTORY_QUEUE, {
     connection: redis,
   });
+  const indexingQueue = new Queue(REPOSITORY_INDEXING_QUEUE, {
+    connection: redis,
+  });
+
+  const analyzerClient = new AnalyzerClient({
+    baseUrl: env.ANALYZER_BASE_URL,
+    internalToken: env.ANALYZER_INTERNAL_TOKEN,
+    requestTimeoutMs: env.ANALYZER_REQUEST_TIMEOUT_MS,
+    maxResponseBytes: env.ANALYZER_MAX_RESPONSE_BYTES,
+    versionCacheTtlMs: env.INDEXING_VERSION_CACHE_TTL_MS,
+  });
 
   const outboxDispatcher = new OutboxDispatcher({
     store: createPrismaOutboxStore(prisma),
-    queue: { ingestion: ingestionQueue, inventory: inventoryQueue },
+    queue: { ingestion: ingestionQueue, inventory: inventoryQueue, indexing: indexingQueue },
     logger,
     pollIntervalMs: env.OUTBOX_POLL_INTERVAL_MS,
     batchSize: env.OUTBOX_BATCH_SIZE,
   });
+
+  const shutdownController = new AbortController();
 
   const workers = registerWorkers(
     redis,
@@ -68,7 +86,27 @@ async function main(): Promise<void> {
       gitMaxSnapshotBytes: env.GIT_MAX_SNAPSHOT_BYTES,
       leaseMs: env.WORKER_LEASE_MS,
       batchSize: 500,
+      enableAutoIndexing: env.ENABLE_AUTO_INDEXING,
+      analyzerVersion: env.INDEXING_ANALYZER_VERSION,
     },
+    {
+      snapshotStorageDir: env.SNAPSHOT_STORAGE_DIR,
+      batchMaxFiles: env.INDEXING_BATCH_MAX_FILES,
+      batchMaxBytes: env.INDEXING_BATCH_MAX_BYTES,
+      indexingTimeoutMs: env.INDEXING_TIMEOUT_MS,
+      parseTimeoutMs: env.INDEXING_PARSE_TIMEOUT_MS,
+      compilerTimeoutMs: env.INDEXING_COMPILER_TIMEOUT_MS,
+      maxFileBytes: env.INDEXING_MAX_FILE_BYTES,
+      maxAstNodes: env.INDEXING_MAX_AST_NODES,
+      compilerMaxOldSpaceMb: env.INDEXING_COMPILER_MAX_OLD_SPACE_MB,
+      enableCompilerEnrichment: env.INDEXING_ENABLE_COMPILER_ENRICHMENT,
+      leaseMs: env.WORKER_LEASE_MS,
+      cleanupBatchSize: env.INDEXING_CLEANUP_BATCH_SIZE,
+      maxLocalRetries: 2,
+      retryBackoffBaseMs: 250,
+    },
+    analyzerClient,
+    shutdownController.signal,
   );
   outboxDispatcher.start();
 
@@ -100,6 +138,7 @@ async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
+    shutdownController.abort();
     logger.info({ signal }, 'Shutting down worker');
     try {
       await leaseRecoverySweeper.stop();
@@ -107,6 +146,7 @@ async function main(): Promise<void> {
       await Promise.all(workers.map((w) => w.close()));
       await ingestionQueue.close();
       await inventoryQueue.close();
+      await indexingQueue.close();
       await new Promise<void>((resolve, reject) => {
         healthServer.close((err) => (err ? reject(err) : resolve()));
       });
