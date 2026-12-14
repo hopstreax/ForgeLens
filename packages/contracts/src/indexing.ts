@@ -3,9 +3,12 @@ import { z } from 'zod';
 import { CommitShaSchema } from './repository.js';
 
 export const INDEXING_CONTRACT_VERSION = 'v1' as const;
+export const SEMANTIC_CONTRACT_VERSION = 'v2' as const;
 export const REPOSITORY_INDEXING_QUEUE = 'repository-indexing' as const;
 export const OUTBOX_EVENT_INDEXING_REQUESTED = 'repository.indexing.requested.v1' as const;
 export const DEFAULT_ANALYZER_VERSION = '0.1.0' as const;
+export const DEFAULT_SEMANTIC_ADAPTER_VERSION = '0.1.0' as const;
+export const DEFAULT_SEMANTIC_NORMALIZATION_VERSION = '1.0.0' as const;
 
 export const SemVerSchema = z
   .string()
@@ -461,3 +464,94 @@ export function aggregateSemanticStatus(
     failedProjectCount: 0,
   };
 }
+
+export const SemanticVersionComponentsSchema = z.object({
+  semanticContractVersion: z.literal(SEMANTIC_CONTRACT_VERSION),
+  semanticAdapterVersion: SemVerSchema,
+  semanticNormalizationVersion: SemVerSchema,
+  typescriptVersion: z.string().min(1),
+});
+export type SemanticVersionComponents = z.infer<typeof SemanticVersionComponentsSchema>;
+
+export const SemanticVersionInfoSchema = SemanticVersionComponentsSchema.extend({
+  semanticVersionHash: Sha256HexSchema,
+});
+export type SemanticVersionInfo = z.infer<typeof SemanticVersionInfoSchema>;
+
+export function computeSemanticVersionHash(components: SemanticVersionComponents): string {
+  const serialized = JSON.stringify([
+    components.semanticContractVersion,
+    components.semanticAdapterVersion,
+    components.semanticNormalizationVersion,
+    components.typescriptVersion,
+  ]);
+  return createHash('sha256').update(serialized, 'utf8').digest('hex');
+}
+
+export const SemanticResourceLimitsSchema = z.object({
+  maxFilesPerProject: z.number().int().min(1).max(10_000),
+  maxProjectBytes: z.number().int().min(1024).max(134_217_728),
+  maxFileBytes: z.number().int().min(1024).max(52_428_800),
+  projectTimeoutMs: z.number().int().min(100).max(300_000),
+  maxOldSpaceMb: z.number().int().min(64).max(4096),
+  maxStdoutBytes: z.number().int().min(1024).max(134_217_728),
+  maxStderrBytes: z.number().int().min(1024).max(1_048_576),
+  maxEdgesPerFile: z.number().int().min(1).max(100_000),
+});
+export type SemanticResourceLimits = z.infer<typeof SemanticResourceLimitsSchema>;
+
+export const DEFAULT_SEMANTIC_RESOURCE_LIMITS: SemanticResourceLimits = {
+  maxFilesPerProject: 2_000,
+  maxProjectBytes: 16 * 1024 * 1024,
+  maxFileBytes: 1024 * 1024,
+  projectTimeoutMs: 30_000,
+  maxOldSpaceMb: 512,
+  maxStdoutBytes: 32 * 1024 * 1024,
+  maxStderrBytes: 65_536,
+  maxEdgesPerFile: 5_000,
+};
+
+export const SemanticSubprocessSourceFileSchema = z.object({
+  path: z.string().min(1),
+  objectSha: GitObjectShaSchema,
+  language: SupportedSourceLanguageSchema,
+  content: z.string(),
+});
+
+export const SemanticSubprocessConfigFileSchema = z.object({
+  path: z.string().min(1),
+  objectSha: GitObjectShaSchema,
+  content: z.string(),
+});
+
+export const SemanticSubprocessRequestSchema = z.object({
+  projectKey: z.string().min(1),
+  configPath: z.string().min(1).nullable(),
+  expectedSemanticVersionHash: Sha256HexSchema,
+  compilerOptions: z.record(z.unknown()),
+  sourceFiles: z.array(SemanticSubprocessSourceFileSchema),
+  configFiles: z.array(SemanticSubprocessConfigFileSchema),
+  limits: SemanticResourceLimitsSchema,
+});
+export type SemanticSubprocessRequest = z.infer<typeof SemanticSubprocessRequestSchema>;
+
+export const SemanticSubprocessDiagnosticSchema = z.object({
+  filePath: z.string().min(1),
+  severity: ParseDiagnosticSeveritySchema,
+  code: z.string().min(1),
+  message: z.string().min(1),
+  startLine: z.number().int().positive().nullable(),
+  startColumn: z.number().int().positive().nullable(),
+});
+export type SemanticSubprocessDiagnostic = z.infer<typeof SemanticSubprocessDiagnosticSchema>;
+
+export const SemanticSubprocessResponseSchema = z.object({
+  projectKey: z.string().min(1),
+  versionInfo: SemanticVersionInfoSchema,
+  status: SemanticEnrichmentStatusSchema,
+  failureReason: z.string().min(1).nullable(),
+  programFileCount: z.number().int().nonnegative(),
+  diagnostics: z.array(SemanticSubprocessDiagnosticSchema),
+  durationMs: z.number().int().nonnegative(),
+});
+export type SemanticSubprocessResponse = z.infer<typeof SemanticSubprocessResponseSchema>;

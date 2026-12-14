@@ -8,11 +8,18 @@ import {
   AnalyzeSymbolsResponseSchema,
   computeCanonicalSymbolId,
   computeEffectiveVersionHash,
+  computeSemanticVersionHash,
+  DEFAULT_SEMANTIC_ADAPTER_VERSION,
+  DEFAULT_SEMANTIC_NORMALIZATION_VERSION,
+  DEFAULT_SEMANTIC_RESOURCE_LIMITS,
   ExtractedModuleEdgeSchema,
   ExtractedSymbolSchema,
   INDEXING_CONTRACT_VERSION,
   OutboxIndexingRequestedPayloadSchema,
   RepositoryIndexingJobPayloadSchema,
+  SEMANTIC_CONTRACT_VERSION,
+  SemanticResourceLimitsSchema,
+  SemanticVersionInfoSchema,
   serializeCanonicalSymbolIdentity,
   SymbolIdSchema,
   type CanonicalSymbolIdentityInput,
@@ -353,5 +360,27 @@ describe('indexing contracts', () => {
         failedProjectCount: 2,
       });
     });
+  });
+
+  it('computes deterministic semanticVersionHash and validates default semantic limits', () => {
+    const base = {
+      semanticContractVersion: SEMANTIC_CONTRACT_VERSION,
+      semanticAdapterVersion: DEFAULT_SEMANTIC_ADAPTER_VERSION,
+      semanticNormalizationVersion: DEFAULT_SEMANTIC_NORMALIZATION_VERSION,
+      typescriptVersion: '5.8.3',
+    };
+    const h1 = computeSemanticVersionHash(base);
+    const h2 = computeSemanticVersionHash({ ...base, typescriptVersion: '5.9.0' });
+    const h3 = computeSemanticVersionHash({ ...base, semanticAdapterVersion: '0.2.0' });
+    expect(h1).toMatch(/^[0-9a-f]{64}$/);
+    expect(h1).not.toBe(h2);
+    expect(h1).not.toBe(h3);
+
+    expect(SemanticVersionInfoSchema.safeParse({ ...base, semanticVersionHash: h1 }).success).toBe(
+      true,
+    );
+    expect(SemanticResourceLimitsSchema.safeParse(DEFAULT_SEMANTIC_RESOURCE_LIMITS).success).toBe(
+      true,
+    );
   });
 });
