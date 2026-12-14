@@ -73,11 +73,11 @@ const GENERATED_BASENAMES = new Set([
 
 const EXTENSION_LANGUAGES: Record<string, string> = {
   '.ts': 'typescript',
-  '.tsx': 'typescript',
+  '.tsx': 'tsx',
   '.mts': 'typescript',
   '.cts': 'typescript',
   '.js': 'javascript',
-  '.jsx': 'javascript',
+  '.jsx': 'jsx',
   '.mjs': 'javascript',
   '.cjs': 'javascript',
   '.py': 'python',

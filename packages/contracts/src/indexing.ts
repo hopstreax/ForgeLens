@@ -354,3 +354,110 @@ export const RepositoryIndexingJobPayloadSchema = OutboxIndexingRequestedPayload
   outboxEventId: z.string().uuid(),
 });
 export type RepositoryIndexingJobPayload = z.infer<typeof RepositoryIndexingJobPayloadSchema>;
+
+export const SemanticResolutionStatusSchema = z.enum([
+  'RESOLVED_INTERNAL',
+  'RESOLVED_EXTERNAL',
+  'UNRESOLVED',
+  'AMBIGUOUS',
+  'DYNAMIC',
+  'UNSUPPORTED',
+]);
+export type SemanticResolutionStatus = z.infer<typeof SemanticResolutionStatusSchema>;
+
+export const SymbolEdgeKindSchema = z.enum([
+  'IMPORTS_SYMBOL',
+  'RE_EXPORTS_SYMBOL',
+  'CALLS',
+  'REFERENCES',
+  'TYPE_REFERENCES',
+  'EXTENDS',
+  'IMPLEMENTS',
+]);
+export type SymbolEdgeKind = z.infer<typeof SymbolEdgeKindSchema>;
+
+export interface SemanticStatusUnitResult {
+  key: string;
+  status: SemanticEnrichmentStatus;
+  failureReason: string | null;
+  truncated?: boolean;
+}
+
+export interface AggregatedSemanticStatus {
+  semanticStatus: SemanticEnrichmentStatus;
+  semanticFailureReason: string | null;
+  projectCount: number;
+  failedProjectCount: number;
+}
+
+const DEFAULT_MAX_FAILURE_REASON_LENGTH = 500;
+
+/**
+ * Deterministically reduces per-project or per-batch semantic statuses using
+ * strict precedence `DEGRADED > FULL > SKIPPED`. Earlier DEGRADED results
+ * are never overwritten by later FULL results, and truncated outputs always
+ * resolve to DEGRADED.
+ */
+export function aggregateSemanticStatus(
+  units: readonly SemanticStatusUnitResult[],
+  options: { enabled: boolean; maxReasonLength?: number },
+): AggregatedSemanticStatus {
+  if (!options.enabled || units.length === 0) {
+    return {
+      semanticStatus: 'SKIPPED',
+      semanticFailureReason: null,
+      projectCount: options.enabled ? units.length : 0,
+      failedProjectCount: 0,
+    };
+  }
+
+  const maxLen = Math.max(32, options.maxReasonLength ?? DEFAULT_MAX_FAILURE_REASON_LENGTH);
+  const sorted = [...units].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+  const degraded: Array<{ key: string; reason: string }> = [];
+  let hasFull = false;
+
+  for (const unit of sorted) {
+    if (unit.truncated || unit.status === 'DEGRADED') {
+      const trimmed = unit.failureReason?.trim();
+      const reason =
+        trimmed && trimmed.length > 0
+          ? trimmed
+          : unit.truncated
+            ? 'SEMANTIC_OUTPUT_TRUNCATED'
+            : 'SEMANTIC_ANALYSIS_DEGRADED';
+      degraded.push({ key: unit.key, reason });
+    } else if (unit.status === 'FULL') {
+      hasFull = true;
+    }
+  }
+
+  if (degraded.length > 0) {
+    const first = degraded[0]!;
+    const prefix = first.key.length > 0 ? `[${first.key}] ` : '';
+    const suffix = degraded.length > 1 ? ` (+${degraded.length - 1} more degraded project(s))` : '';
+    const summary = `${prefix}${first.reason}${suffix}`.slice(0, maxLen);
+    return {
+      semanticStatus: 'DEGRADED',
+      semanticFailureReason: summary,
+      projectCount: sorted.length,
+      failedProjectCount: degraded.length,
+    };
+  }
+
+  if (hasFull) {
+    return {
+      semanticStatus: 'FULL',
+      semanticFailureReason: null,
+      projectCount: sorted.length,
+      failedProjectCount: 0,
+    };
+  }
+
+  return {
+    semanticStatus: 'SKIPPED',
+    semanticFailureReason: null,
+    projectCount: sorted.length,
+    failedProjectCount: 0,
+  };
+}

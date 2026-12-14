@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  aggregateSemanticStatus,
   AnalyzeSymbolsRequestSchema,
   AnalyzeSymbolsResponseSchema,
   computeCanonicalSymbolId,
@@ -237,5 +238,120 @@ describe('indexing contracts', () => {
         outboxEventId: '55555555-5555-4555-8555-555555555555',
       }).success,
     ).toBe(true);
+  });
+
+  describe('aggregateSemanticStatus', () => {
+    it('returns SKIPPED when enrichment is disabled or no eligible units exist', () => {
+      expect(
+        aggregateSemanticStatus([{ key: 'tsconfig.json', status: 'FULL', failureReason: null }], {
+          enabled: false,
+        }),
+      ).toEqual({
+        semanticStatus: 'SKIPPED',
+        semanticFailureReason: null,
+        projectCount: 0,
+        failedProjectCount: 0,
+      });
+
+      expect(aggregateSemanticStatus([], { enabled: true })).toEqual({
+        semanticStatus: 'SKIPPED',
+        semanticFailureReason: null,
+        projectCount: 0,
+        failedProjectCount: 0,
+      });
+    });
+
+    it('returns FULL when all projects are FULL or FULL + empty SKIPPED', () => {
+      expect(
+        aggregateSemanticStatus(
+          [
+            { key: 'apps/api/tsconfig.json', status: 'FULL', failureReason: null },
+            { key: 'apps/web/tsconfig.json', status: 'FULL', failureReason: null },
+          ],
+          { enabled: true },
+        ),
+      ).toEqual({
+        semanticStatus: 'FULL',
+        semanticFailureReason: null,
+        projectCount: 2,
+        failedProjectCount: 0,
+      });
+
+      expect(
+        aggregateSemanticStatus(
+          [
+            { key: 'apps/empty/tsconfig.json', status: 'SKIPPED', failureReason: null },
+            { key: 'apps/api/tsconfig.json', status: 'FULL', failureReason: null },
+          ],
+          { enabled: true },
+        ),
+      ).toEqual({
+        semanticStatus: 'FULL',
+        semanticFailureReason: null,
+        projectCount: 2,
+        failedProjectCount: 0,
+      });
+    });
+
+    it('never overwrites an earlier DEGRADED result with a later FULL result', () => {
+      const result = aggregateSemanticStatus(
+        [
+          { key: 'apps/a/tsconfig.json', status: 'DEGRADED', failureReason: 'COMPILER_TIMEOUT' },
+          { key: 'apps/b/tsconfig.json', status: 'FULL', failureReason: null },
+        ],
+        { enabled: true },
+      );
+
+      expect(result).toEqual({
+        semanticStatus: 'DEGRADED',
+        semanticFailureReason: '[apps/a/tsconfig.json] COMPILER_TIMEOUT',
+        projectCount: 2,
+        failedProjectCount: 1,
+      });
+    });
+
+    it('treats truncated semantic output as DEGRADED even if status was FULL or SKIPPED', () => {
+      expect(
+        aggregateSemanticStatus(
+          [
+            {
+              key: 'apps/huge/tsconfig.json',
+              status: 'FULL',
+              failureReason: null,
+              truncated: true,
+            },
+          ],
+          { enabled: true },
+        ),
+      ).toEqual({
+        semanticStatus: 'DEGRADED',
+        semanticFailureReason: '[apps/huge/tsconfig.json] SEMANTIC_OUTPUT_TRUNCATED',
+        projectCount: 1,
+        failedProjectCount: 1,
+      });
+    });
+
+    it('is deterministic regardless of project input order', () => {
+      const a = { key: 'apps/a/tsconfig.json', status: 'DEGRADED' as const, failureReason: 'OOM' };
+      const b = { key: 'apps/b/tsconfig.json', status: 'FULL' as const, failureReason: null };
+      const c = {
+        key: 'apps/c/tsconfig.json',
+        status: 'DEGRADED' as const,
+        failureReason: 'TIMEOUT',
+      };
+
+      const order1 = aggregateSemanticStatus([a, b, c], { enabled: true });
+      const order2 = aggregateSemanticStatus([c, b, a], { enabled: true });
+      const order3 = aggregateSemanticStatus([b, c, a], { enabled: true });
+
+      expect(order1).toEqual(order2);
+      expect(order2).toEqual(order3);
+      expect(order1).toEqual({
+        semanticStatus: 'DEGRADED',
+        semanticFailureReason: '[apps/a/tsconfig.json] OOM (+1 more degraded project(s))',
+        projectCount: 3,
+        failedProjectCount: 2,
+      });
+    });
   });
 });

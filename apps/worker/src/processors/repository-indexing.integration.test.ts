@@ -767,4 +767,428 @@ describe('repository-indexing PostgreSQL integration', () => {
       await prisma.repository.delete({ where: { id: repo.id } });
     }
   });
+
+  it('enforces RepositorySemanticProject and RepositorySymbolEdge constraints and composite FKs', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+    try {
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: {
+          status: 'COMPLETED',
+          eligibleCount: 1,
+          discoveredCount: 1,
+          completedAt: new Date(),
+        },
+      });
+
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'COMPLETED',
+          generation: 1,
+        },
+      });
+
+      await prisma.repositorySymbol.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          symbolId: PARENT_SYM_ID,
+          filePath: 'src/index.ts',
+          name: 'callerFn',
+          kind: 'FUNCTION',
+          isExported: true,
+          isDefaultExport: false,
+          overloadIndex: 0,
+          parametersJson: [],
+          startLine: 1,
+          startColumn: 1,
+          endLine: 5,
+          endColumn: 2,
+          language: 'typescript',
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+      await prisma.repositorySymbol.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          symbolId: CHILD_SYM_ID,
+          filePath: 'src/index.ts',
+          name: 'calleeFn',
+          kind: 'FUNCTION',
+          isExported: false,
+          isDefaultExport: false,
+          overloadIndex: 0,
+          parametersJson: [],
+          startLine: 7,
+          startColumn: 1,
+          endLine: 10,
+          endColumn: 2,
+          language: 'typescript',
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+
+      // RepositorySemanticProject constraints: DEGRADED requires non-null failureReason; FULL requires null
+      await expect(
+        prisma.repositorySemanticProject.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            projectKey: 'tsconfig.json',
+            configPath: 'tsconfig.json',
+            semanticVersionHash: VERSION_HASH,
+            inputDigest: VERSION_HASH,
+            outputDigest: VERSION_HASH,
+            status: 'DEGRADED',
+            failureReason: null,
+          },
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        prisma.repositorySemanticProject.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            projectKey: 'tsconfig.json',
+            configPath: 'tsconfig.json',
+            semanticVersionHash: VERSION_HASH,
+            inputDigest: VERSION_HASH,
+            outputDigest: VERSION_HASH,
+            status: 'FULL',
+            failureReason: 'SHOULD_BE_NULL',
+          },
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        prisma.repositorySemanticProject.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            projectKey: 'tsconfig.json',
+            configPath: 'tsconfig.json',
+            semanticVersionHash: VERSION_HASH,
+            inputDigest: VERSION_HASH,
+            outputDigest: VERSION_HASH,
+            status: 'FULL',
+            failureReason: null,
+            edgeCount: -1,
+          },
+        }),
+      ).rejects.toThrow();
+
+      const validProj = await prisma.repositorySemanticProject.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          projectKey: 'tsconfig.json',
+          configPath: 'tsconfig.json',
+          semanticVersionHash: VERSION_HASH,
+          inputDigest: VERSION_HASH,
+          outputDigest: VERSION_HASH,
+          status: 'FULL',
+          failureReason: null,
+          fileCount: 1,
+          edgeCount: 2,
+        },
+      });
+      expect(validProj.status).toBe('FULL');
+
+      // RepositorySymbolEdge constraints: RESOLVED_INTERNAL requires targetFilePath & targetSymbolId
+      await expect(
+        prisma.repositorySymbolEdge.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            edgeId: '1'.repeat(64),
+            edgeKind: 'CALLS',
+            sourceFilePath: 'src/index.ts',
+            sourceSymbolId: PARENT_SYM_ID,
+            targetFilePath: 'src/index.ts',
+            targetSymbolId: null,
+            rawName: 'calleeFn',
+            resolutionStatus: 'RESOLVED_INTERNAL',
+            startLine: 2,
+            startColumn: 3,
+            endLine: 2,
+            endColumn: 11,
+            semanticSource: 'TS_COMPILER_API',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // Composite FK rejects non-existent targetSymbolId in this generation
+      await expect(
+        prisma.repositorySymbolEdge.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            edgeId: '2'.repeat(64),
+            edgeKind: 'CALLS',
+            sourceFilePath: 'src/index.ts',
+            sourceSymbolId: PARENT_SYM_ID,
+            targetFilePath: 'src/index.ts',
+            targetSymbolId: 'f'.repeat(64),
+            rawName: 'missingFn',
+            resolutionStatus: 'RESOLVED_INTERNAL',
+            startLine: 2,
+            startColumn: 3,
+            endLine: 2,
+            endColumn: 12,
+            semanticSource: 'TS_COMPILER_API',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // RESOLVED_EXTERNAL requires non-empty externalPackage and null target fields
+      await expect(
+        prisma.repositorySymbolEdge.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            edgeId: '3'.repeat(64),
+            edgeKind: 'IMPORTS_SYMBOL',
+            sourceFilePath: 'src/index.ts',
+            sourceSymbolId: null,
+            externalPackage: null,
+            rawName: 'z',
+            resolutionStatus: 'RESOLVED_EXTERNAL',
+            startLine: 1,
+            startColumn: 10,
+            endLine: 1,
+            endColumn: 11,
+            semanticSource: 'TS_COMPILER_API',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // Empty span rejected by chk_symbol_edge_span
+      await expect(
+        prisma.repositorySymbolEdge.create({
+          data: {
+            indexId: index.id,
+            generation: 1,
+            edgeId: '4'.repeat(64),
+            edgeKind: 'CALLS',
+            sourceFilePath: 'src/index.ts',
+            sourceSymbolId: PARENT_SYM_ID,
+            rawName: 'unknown',
+            resolutionStatus: 'UNRESOLVED',
+            startLine: 2,
+            startColumn: 5,
+            endLine: 2,
+            endColumn: 5,
+            semanticSource: 'TS_COMPILER_API',
+          },
+        }),
+      ).rejects.toThrow();
+
+      const validInternal = await prisma.repositorySymbolEdge.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          edgeId: '5'.repeat(64),
+          edgeKind: 'CALLS',
+          sourceFilePath: 'src/index.ts',
+          sourceSymbolId: PARENT_SYM_ID,
+          targetFilePath: 'src/index.ts',
+          targetSymbolId: CHILD_SYM_ID,
+          rawName: 'calleeFn',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          startLine: 2,
+          startColumn: 3,
+          endLine: 2,
+          endColumn: 11,
+          semanticSource: 'TS_COMPILER_API',
+        },
+      });
+      expect(validInternal.targetSymbolId).toBe(CHILD_SYM_ID);
+
+      const validExternal = await prisma.repositorySymbolEdge.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          edgeId: '6'.repeat(64),
+          edgeKind: 'IMPORTS_SYMBOL',
+          sourceFilePath: 'src/index.ts',
+          sourceSymbolId: null,
+          externalPackage: 'zod',
+          rawName: 'z',
+          resolutionStatus: 'RESOLVED_EXTERNAL',
+          startLine: 1,
+          startColumn: 10,
+          endLine: 1,
+          endColumn: 11,
+          semanticSource: 'TS_COMPILER_API',
+        },
+      });
+      expect(validExternal.externalPackage).toBe('zod');
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  });
+
+  it('cleans up stale semantic projects and symbol edges before symbols while preserving active generation', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+    try {
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: {
+          status: 'COMPLETED',
+          eligibleCount: 1,
+          discoveredCount: 1,
+          completedAt: new Date(),
+        },
+      });
+
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'COMPLETED',
+          generation: 2,
+        },
+      });
+
+      // Seed stale generation 1 with symbols + semantic project + symbol edge referencing symbols
+      await prisma.repositorySymbol.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          symbolId: PARENT_SYM_ID,
+          filePath: 'src/index.ts',
+          name: 'staleCaller',
+          kind: 'FUNCTION',
+          isExported: true,
+          isDefaultExport: false,
+          overloadIndex: 0,
+          parametersJson: [],
+          startLine: 1,
+          startColumn: 1,
+          endLine: 3,
+          endColumn: 2,
+          language: 'typescript',
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+      await prisma.repositorySemanticProject.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          projectKey: 'tsconfig.json',
+          configPath: 'tsconfig.json',
+          semanticVersionHash: VERSION_HASH,
+          inputDigest: VERSION_HASH,
+          outputDigest: VERSION_HASH,
+          status: 'DEGRADED',
+          failureReason: 'COMPILER_TIMEOUT',
+        },
+      });
+      await prisma.repositorySymbolEdge.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          edgeId: '7'.repeat(64),
+          edgeKind: 'CALLS',
+          sourceFilePath: 'src/index.ts',
+          sourceSymbolId: PARENT_SYM_ID,
+          targetFilePath: 'src/index.ts',
+          targetSymbolId: PARENT_SYM_ID,
+          rawName: 'staleCaller',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          startLine: 2,
+          startColumn: 3,
+          endLine: 2,
+          endColumn: 14,
+          semanticSource: 'TS_COMPILER_API',
+        },
+      });
+
+      // Seed active generation 2 with its own symbol, semantic project, and symbol edge
+      await prisma.repositorySymbol.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          symbolId: PARENT_SYM_ID,
+          filePath: 'src/index.ts',
+          name: 'activeCaller',
+          kind: 'FUNCTION',
+          isExported: true,
+          isDefaultExport: false,
+          overloadIndex: 0,
+          parametersJson: [],
+          startLine: 1,
+          startColumn: 1,
+          endLine: 3,
+          endColumn: 2,
+          language: 'typescript',
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+      await prisma.repositorySemanticProject.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          projectKey: 'tsconfig.json',
+          configPath: 'tsconfig.json',
+          semanticVersionHash: VERSION_HASH,
+          inputDigest: VERSION_HASH,
+          outputDigest: VERSION_HASH,
+          status: 'FULL',
+          failureReason: null,
+        },
+      });
+      await prisma.repositorySymbolEdge.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          edgeId: '8'.repeat(64),
+          edgeKind: 'CALLS',
+          sourceFilePath: 'src/index.ts',
+          sourceSymbolId: PARENT_SYM_ID,
+          targetFilePath: 'src/index.ts',
+          targetSymbolId: PARENT_SYM_ID,
+          rawName: 'activeCaller',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          startLine: 2,
+          startColumn: 3,
+          endLine: 2,
+          endColumn: 15,
+          semanticSource: 'TS_COMPILER_API',
+        },
+      });
+
+      // Sweep stale generations (first run deletes gen 1; second run is idempotent no-op)
+      const swept1 = await sweepStaleIndexGenerations(prisma, logger);
+      const gen1Swept = swept1.find((s) => s.indexId === index.id && s.generation === 1);
+      expect(gen1Swept?.result.symbolEdgesDeleted).toBe(1);
+      expect(gen1Swept?.result.semanticProjectsDeleted).toBe(1);
+      expect(gen1Swept?.result.symbolsDeleted).toBe(1);
+
+      const gen1Cleanup = await cleanupOldGenerations(prisma, logger, {
+        indexId: index.id,
+        keepGeneration: 2,
+      });
+      expect(gen1Cleanup.cleanedGenerations).toEqual([]);
+
+      // Active generation 2 rows must remain completely intact
+      const visible = await findVisibleCompletedIndex(prisma, rev.id, '0.1.0');
+      expect(visible).not.toBeNull();
+      expect(visible!.symbols).toHaveLength(1);
+      expect(visible!.semanticProjects).toHaveLength(1);
+      expect(visible!.symbolEdges).toHaveLength(1);
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  });
 });

@@ -31,7 +31,7 @@ export const WorkerEnvSchema = z
     GIT_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
     GIT_MAX_OUTPUT_BYTES: z.coerce.number().int().min(4096).max(52428800).default(2097152),
     GIT_MAX_SNAPSHOT_BYTES: z.coerce.number().int().min(1048576).max(2147483648).default(268435456),
-    INVENTORY_VERSION: z.string().min(1).default('1.0.0'),
+    INVENTORY_VERSION: z.string().min(1).default('1.1.0'),
     INVENTORY_MAX_FILES: z.coerce.number().int().min(1).max(250000).default(25000),
     INVENTORY_MAX_FILE_BYTES: z.coerce.number().int().min(1024).max(52428800).default(1048576),
     INVENTORY_MAX_TOTAL_ELIGIBLE_BYTES: z.coerce

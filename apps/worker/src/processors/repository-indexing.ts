@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { UnrecoverableError, type Job } from 'bullmq';
 import {
+  aggregateSemanticStatus,
   type AnalyzeResourceLimits,
   type AnalyzeSymbolsRequest,
   type AnalyzeSymbolsResponse,
   type AnalyzerVersionInfo,
   INDEXING_CONTRACT_VERSION,
   RepositoryIndexingJobPayloadSchema,
+  type SemanticStatusUnitResult,
   type SupportedSourceLanguage,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
@@ -250,25 +252,41 @@ export async function findVisibleCompletedIndex(
   });
   if (!index) return null;
 
-  const [symbols, edges, fileOutcomes, diagnostics, batches] = await Promise.all([
-    prisma.repositorySymbol.findMany({
-      where: { indexId: index.id, generation: index.generation },
-    }),
-    prisma.repositoryModuleEdge.findMany({
-      where: { indexId: index.id, generation: index.generation },
-    }),
-    prisma.repositoryIndexFileOutcome.findMany({
-      where: { indexId: index.id, generation: index.generation },
-    }),
-    prisma.repositoryIndexDiagnostic.findMany({
-      where: { indexId: index.id, generation: index.generation },
-    }),
-    prisma.repositoryIndexBatch.findMany({
-      where: { indexId: index.id, generation: index.generation },
-    }),
-  ]);
+  const [symbols, edges, symbolEdges, semanticProjects, fileOutcomes, diagnostics, batches] =
+    await Promise.all([
+      prisma.repositorySymbol.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+      prisma.repositoryModuleEdge.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+      prisma.repositorySymbolEdge.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+      prisma.repositorySemanticProject.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+      prisma.repositoryIndexFileOutcome.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+      prisma.repositoryIndexDiagnostic.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+      prisma.repositoryIndexBatch.findMany({
+        where: { indexId: index.id, generation: index.generation },
+      }),
+    ]);
 
-  return { index, symbols, edges, fileOutcomes, diagnostics, batches };
+  return {
+    index,
+    symbols,
+    edges,
+    symbolEdges,
+    semanticProjects,
+    fileOutcomes,
+    diagnostics,
+    batches,
+  };
 }
 
 export async function processRepositoryIndexing(
@@ -837,8 +855,7 @@ export async function processRepositoryIndexing(
       });
     };
 
-    let lastSemanticStatus: 'FULL' | 'DEGRADED' | 'SKIPPED' = 'SKIPPED';
-    let lastSemanticFailureReason: string | null = null;
+    const batchSemanticUnits: SemanticStatusUnitResult[] = [];
 
     const executeBatch = async (
       files: PlannableSourceFile[],
@@ -1059,8 +1076,11 @@ export async function processRepositoryIndexing(
 
       const orderedSymbols = orderSymbolsParentsFirst(response.symbols);
 
-      lastSemanticStatus = response.semanticStatus;
-      lastSemanticFailureReason = response.semanticFailureReason;
+      batchSemanticUnits.push({
+        key: `batch-${String(batchIndex).padStart(6, '0')}`,
+        status: response.semanticStatus,
+        failureReason: response.semanticFailureReason,
+      });
 
       // Persist batch ledger and all child records atomically with generation fencing
       await prisma.$transaction(async (tx) => {
@@ -1303,6 +1323,8 @@ export async function processRepositoryIndexing(
       const abortedFileCount = outcomes.filter((o) => o.status === 'ABORTED').length;
       const skippedFileCount = outcomes.length - indexedFileCount - abortedFileCount;
 
+      const aggregatedSemantic = aggregateSemanticStatus(batchSemanticUnits, { enabled: true });
+
       const updated = await tx.repositoryIndex.updateMany({
         where: {
           id: payload.indexId,
@@ -1315,8 +1337,8 @@ export async function processRepositoryIndexing(
           claimToken: null,
           leaseExpiresAt: null,
           effectiveVersionHash: pinnedVersionHash,
-          semanticStatus: lastSemanticStatus,
-          semanticFailureReason: lastSemanticFailureReason,
+          semanticStatus: aggregatedSemantic.semanticStatus,
+          semanticFailureReason: aggregatedSemantic.semanticFailureReason,
           eligibleFileCount: inventoryFiles.length,
           indexedFileCount,
           abortedFileCount,

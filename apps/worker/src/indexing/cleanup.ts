@@ -3,6 +3,8 @@ import type { Logger } from '@forgelens/logger';
 
 export interface CleanupResult {
   diagnosticsDeleted: number;
+  symbolEdgesDeleted: number;
+  semanticProjectsDeleted: number;
   edgesDeleted: number;
   fileOutcomesDeleted: number;
   symbolsDeleted: number;
@@ -64,6 +66,8 @@ export async function cleanupGenerationChildRows(
 
   const result: CleanupResult = {
     diagnosticsDeleted: 0,
+    symbolEdgesDeleted: 0,
+    semanticProjectsDeleted: 0,
     edgesDeleted: 0,
     fileOutcomesDeleted: 0,
     symbolsDeleted: 0,
@@ -106,7 +110,41 @@ export async function cleanupGenerationChildRows(
     if (deleted < batchSize) break;
   }
 
-  // 2. Module edges
+  // 2. Semantic symbol edges (must be deleted before repository_symbols due to composite FKs)
+  while (true) {
+    const deleted = await runBoundedDelete(async (client) => {
+      const n = await client.$executeRaw`
+        DELETE FROM repository_symbol_edges
+        WHERE id IN (
+          SELECT id FROM repository_symbol_edges
+          WHERE index_id = ${indexId} AND generation = ${generation}
+          LIMIT ${batchSize}
+        )
+      `;
+      return Number(n);
+    });
+    result.symbolEdgesDeleted += deleted;
+    if (deleted < batchSize) break;
+  }
+
+  // 3. Semantic project ledger
+  while (true) {
+    const deleted = await runBoundedDelete(async (client) => {
+      const n = await client.$executeRaw`
+        DELETE FROM repository_semantic_projects
+        WHERE id IN (
+          SELECT id FROM repository_semantic_projects
+          WHERE index_id = ${indexId} AND generation = ${generation}
+          LIMIT ${batchSize}
+        )
+      `;
+      return Number(n);
+    });
+    result.semanticProjectsDeleted += deleted;
+    if (deleted < batchSize) break;
+  }
+
+  // 4. Module edges
   while (true) {
     const deleted = await runBoundedDelete(async (client) => {
       const n = await client.$executeRaw`
@@ -123,7 +161,7 @@ export async function cleanupGenerationChildRows(
     if (deleted < batchSize) break;
   }
 
-  // 3. File outcomes
+  // 5. File outcomes
   while (true) {
     const deleted = await runBoundedDelete(async (client) => {
       const n = await client.$executeRaw`
@@ -140,7 +178,7 @@ export async function cleanupGenerationChildRows(
     if (deleted < batchSize) break;
   }
 
-  // 4. Symbols: delete leaves first in bounded iterations
+  // 6. Symbols: delete leaves first in bounded iterations
   while (true) {
     const deleted = await runBoundedDelete(async (client) => {
       const n = await client.$executeRaw`
@@ -166,7 +204,7 @@ export async function cleanupGenerationChildRows(
     if (deleted === 0) break;
   }
 
-  // 5. Batch ledger
+  // 7. Batch ledger
   while (true) {
     const deleted = await runBoundedDelete(async (client) => {
       const n = await client.$executeRaw`
@@ -213,9 +251,13 @@ export async function sweepStaleIndexGenerations(
     FROM (
       SELECT index_id, generation FROM repository_index_batches
       UNION
+      SELECT index_id, generation FROM repository_semantic_projects
+      UNION
       SELECT index_id, generation FROM repository_index_file_outcomes
       UNION
       SELECT index_id, generation FROM repository_symbols
+      UNION
+      SELECT index_id, generation FROM repository_symbol_edges
       UNION
       SELECT index_id, generation FROM repository_module_edges
       UNION
@@ -238,6 +280,8 @@ export async function sweepStaleIndexGenerations(
     });
     const totalDeleted =
       result.diagnosticsDeleted +
+      result.symbolEdgesDeleted +
+      result.semanticProjectsDeleted +
       result.edgesDeleted +
       result.fileOutcomesDeleted +
       result.symbolsDeleted +
@@ -267,9 +311,13 @@ export async function cleanupOldGenerations(
     SELECT DISTINCT generation FROM (
       SELECT generation FROM repository_index_batches WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
       UNION
+      SELECT generation FROM repository_semantic_projects WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
+      UNION
       SELECT generation FROM repository_index_file_outcomes WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
       UNION
       SELECT generation FROM repository_symbols WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
+      UNION
+      SELECT generation FROM repository_symbol_edges WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
       UNION
       SELECT generation FROM repository_module_edges WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
       UNION

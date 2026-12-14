@@ -189,6 +189,25 @@ enum DiagnosticSource {
   READER
 }
 
+enum SemanticResolutionStatus {
+  RESOLVED_INTERNAL
+  RESOLVED_EXTERNAL
+  UNRESOLVED
+  AMBIGUOUS
+  DYNAMIC
+  UNSUPPORTED
+}
+
+enum SymbolEdgeKind {
+  IMPORTS_SYMBOL
+  RE_EXPORTS_SYMBOL
+  CALLS
+  REFERENCES
+  TYPE_REFERENCES
+  EXTENDS
+  IMPLEMENTS
+}
+
 /// Registered Git repository tracked by ForgeLens.
 model Repository {
   id            String                @id @default(uuid())
@@ -305,28 +324,35 @@ model RepositoryIndex {
   attemptCount          Int                          @default(0) @map("attempt_count")
   claimToken            String?                      @map("claim_token")
   leaseExpiresAt        DateTime?                    @map("lease_expires_at")
-  effectiveVersionHash  String?                      @map("effective_version_hash") @db.VarChar(64)
-  semanticStatus        IndexSemanticStatus?         @map("semantic_status")
-  semanticFailureReason String?                      @map("semantic_failure_reason")
-  eligibleFileCount     Int                          @default(0) @map("eligible_file_count")
-  indexedFileCount      Int                          @default(0) @map("indexed_file_count")
-  abortedFileCount      Int                          @default(0) @map("aborted_file_count")
-  skippedFileCount      Int                          @default(0) @map("skipped_file_count")
-  symbolCount           Int                          @default(0) @map("symbol_count")
-  edgeCount             Int                          @default(0) @map("edge_count")
-  diagnosticCount       Int                          @default(0) @map("diagnostic_count")
-  durationMs            Int?                         @map("duration_ms")
-  errorCode             String?                      @map("error_code")
-  errorMessage          String?                      @map("error_message")
-  startedAt             DateTime?                    @map("started_at")
-  completedAt           DateTime?                    @map("completed_at")
-  createdAt             DateTime                     @default(now()) @map("created_at")
-  updatedAt             DateTime                     @updatedAt @map("updated_at")
-  batches               RepositoryIndexBatch[]
-  symbols               RepositorySymbol[]
-  moduleEdges           RepositoryModuleEdge[]
-  fileOutcomes          RepositoryIndexFileOutcome[]
-  diagnostics           RepositoryIndexDiagnostic[]
+  effectiveVersionHash       String?                      @map("effective_version_hash") @db.VarChar(64)
+  structuralVersionHash      String?                      @map("structural_version_hash") @db.VarChar(64)
+  semanticVersionHash        String?                      @map("semantic_version_hash") @db.VarChar(64)
+  semanticStatus             IndexSemanticStatus?         @map("semantic_status")
+  semanticFailureReason      String?                      @map("semantic_failure_reason")
+  eligibleFileCount          Int                          @default(0) @map("eligible_file_count")
+  indexedFileCount           Int                          @default(0) @map("indexed_file_count")
+  abortedFileCount           Int                          @default(0) @map("aborted_file_count")
+  skippedFileCount           Int                          @default(0) @map("skipped_file_count")
+  symbolCount                Int                          @default(0) @map("symbol_count")
+  edgeCount                  Int                          @default(0) @map("edge_count")
+  symbolEdgeCount            Int                          @default(0) @map("symbol_edge_count")
+  semanticProjectCount       Int                          @default(0) @map("semantic_project_count")
+  semanticFailedProjectCount Int                          @default(0) @map("semantic_failed_project_count")
+  diagnosticCount            Int                          @default(0) @map("diagnostic_count")
+  durationMs                 Int?                         @map("duration_ms")
+  errorCode                  String?                      @map("error_code")
+  errorMessage               String?                      @map("error_message")
+  startedAt                  DateTime?                    @map("started_at")
+  completedAt                DateTime?                    @map("completed_at")
+  createdAt                  DateTime                     @default(now()) @map("created_at")
+  updatedAt                  DateTime                     @updatedAt @map("updated_at")
+  batches                    RepositoryIndexBatch[]
+  semanticProjects           RepositorySemanticProject[]
+  symbols                    RepositorySymbol[]
+  moduleEdges                RepositoryModuleEdge[]
+  symbolEdges                RepositorySymbolEdge[]
+  fileOutcomes               RepositoryIndexFileOutcome[]
+  diagnostics                RepositoryIndexDiagnostic[]
 
   @@unique([revisionId, analyzerVersion])
   @@index([revisionId, status])
@@ -386,6 +412,8 @@ model RepositorySymbol {
   syntaxSource       SyntaxSource            @map("syntax_source")
   semanticSource     SemanticSource?         @map("semantic_source")
   createdAt          DateTime                @default(now()) @map("created_at")
+  outgoingEdges      RepositorySymbolEdge[]  @relation("SymbolEdgeSource")
+  incomingEdges      RepositorySymbolEdge[]  @relation("SymbolEdgeTarget")
 
   @@unique([indexId, generation, symbolId])
   @@index([indexId, generation, filePath])
@@ -419,6 +447,65 @@ model RepositoryModuleEdge {
   @@index([indexId, generation, sourcePath])
   @@index([indexId, generation, resolvedTargetPath])
   @@map("repository_module_edges")
+}
+
+/// Durable semantic project execution ledger scoped to a RepositoryIndex generation.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositorySemanticProject {
+  id                  String              @id @default(uuid())
+  indexId             String              @map("index_id")
+  index               RepositoryIndex     @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation          Int
+  projectKey          String              @map("project_key")
+  configPath          String?             @map("config_path")
+  semanticVersionHash String              @map("semantic_version_hash") @db.VarChar(64)
+  inputDigest         String              @map("input_digest") @db.VarChar(64)
+  outputDigest        String              @map("output_digest") @db.VarChar(64)
+  status              IndexSemanticStatus
+  failureReason       String?             @map("failure_reason")
+  fileCount           Int                 @default(0) @map("file_count")
+  edgeCount           Int                 @default(0) @map("edge_count")
+  diagnosticCount     Int                 @default(0) @map("diagnostic_count")
+  durationMs          Int                 @default(0) @map("duration_ms")
+  createdAt           DateTime            @default(now()) @map("created_at")
+
+  @@unique([indexId, generation, projectKey])
+  @@index([indexId, generation, status])
+  @@map("repository_semantic_projects")
+}
+
+/// Generation-scoped semantic relationship edge anchored to RepositoryIndex.
+/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+model RepositorySymbolEdge {
+  id               String                   @id @default(uuid())
+  indexId          String                   @map("index_id")
+  index            RepositoryIndex          @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  generation       Int
+  edgeId           String                   @map("edge_id") @db.VarChar(64)
+  edgeKind         SymbolEdgeKind           @map("edge_kind")
+  sourceFilePath   String                   @map("source_file_path")
+  sourceSymbolId   String?                  @map("source_symbol_id") @db.VarChar(64)
+  sourceSymbol     RepositorySymbol?        @relation("SymbolEdgeSource", fields: [indexId, generation, sourceSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  targetFilePath   String?                  @map("target_file_path")
+  targetSymbolId   String?                  @map("target_symbol_id") @db.VarChar(64)
+  targetSymbol     RepositorySymbol?        @relation("SymbolEdgeTarget", fields: [indexId, generation, targetSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  externalPackage  String?                  @map("external_package")
+  rawName          String                   @map("raw_name")
+  resolutionStatus SemanticResolutionStatus @map("resolution_status")
+  resolutionReason String?                  @map("resolution_reason")
+  startLine        Int                      @map("start_line")
+  startColumn      Int                      @map("start_column")
+  endLine          Int                      @map("end_line")
+  endColumn        Int                      @map("end_column")
+  semanticSource   SemanticSource           @map("semantic_source")
+  createdAt        DateTime                 @default(now()) @map("created_at")
+
+  @@unique([indexId, generation, edgeId])
+  @@index([indexId, generation, sourceSymbolId, edgeKind])
+  @@index([indexId, generation, targetSymbolId, edgeKind])
+  @@index([indexId, generation, sourceFilePath])
+  @@index([indexId, generation, resolutionStatus])
+  @@map("repository_symbol_edges")
 }
 
 /// Per-file indexing disposition scoped to a RepositoryIndex generation.

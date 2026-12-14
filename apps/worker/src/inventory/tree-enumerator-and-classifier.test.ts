@@ -197,6 +197,62 @@ describe('File classification & exclusion rules', () => {
       included: true,
     });
     expect(
+      classifyInventoryEntry(makeEntry('src/component.tsx'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'tsx',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/component.jsx'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'jsx',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/Component.TSX'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'tsx',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/Widget.JSX'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'jsx',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/module.mts'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'typescript',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/module.cjs'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'javascript',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/worker.py'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: 'python',
+      category: 'SOURCE',
+      included: true,
+    });
+    expect(
+      classifyInventoryEntry(makeEntry('src/notes.unknownext'), { maxFileBytes: 1000 }),
+    ).toMatchObject({
+      language: null,
+      category: 'UNKNOWN',
+      included: true,
+    });
+    expect(
       classifyInventoryEntry(makeEntry('src/app.test.ts'), { maxFileBytes: 1000 }),
     ).toMatchObject({
       language: 'typescript',

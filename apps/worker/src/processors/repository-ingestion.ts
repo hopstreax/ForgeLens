@@ -47,7 +47,7 @@ export const DEFAULT_INGESTION_WORKER_CONFIG: IngestionWorkerConfig = {
   gitMaxOutputBytes: 2_097_152,
   gitMaxSnapshotBytes: 268_435_456,
   leaseMs: 60_000,
-  inventoryVersion: '1.0.0',
+  inventoryVersion: '1.1.0',
 };
 
 export interface IngestionExecutionDeps {

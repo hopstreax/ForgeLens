@@ -19,6 +19,7 @@ import {
   orderSymbolsParentsFirst,
   splitBatchDeterministically,
 } from '../indexing/batch-planner.js';
+import { cleanupGenerationChildRows } from '../indexing/cleanup.js';
 import { buildIndexingJobId, dispatchOutboxBatch, type OutboxStore } from '../outbox/dispatcher.js';
 import { type IndexingAnalyzerPort, processRepositoryIndexing } from './repository-indexing.js';
 
@@ -102,6 +103,8 @@ interface FakeIndexRow {
   leaseExpiresAt: Date | null;
   effectiveVersionHash: string | null;
   startedAt: Date | null;
+  semanticStatus?: string | null;
+  semanticFailureReason?: string | null;
   errorCode?: string | null;
   errorMessage?: string | null;
 }
@@ -959,5 +962,75 @@ describe('processRepositoryIndexing reliability', () => {
     });
     expect(out.status).toBe('completed');
     expect(state.indexRow.status).toBe('COMPLETED');
+  });
+
+  it('preserves DEGRADED semantic status when batch 1 is DEGRADED and batch 2 is FULL', async () => {
+    const state = baseState([
+      { path: 'a.ts', objectSha: SHA_1, language: 'typescript', sizeBytes: 5 },
+      { path: 'b.ts', objectSha: SHA_2, language: 'typescript', sizeBytes: 5 },
+    ]);
+    const prisma = makeFakePrisma(state);
+
+    let call = 0;
+    const out = await processRepositoryIndexing(makeJob(), prisma, logger, {
+      config: { snapshotStorageDir: './tmp', batchMaxFiles: 1 },
+      deps: {
+        analyzerClient: {
+          getVersion: vi.fn(async () => VERSION_INFO),
+          analyzeSymbols: vi.fn(async (req) => {
+            call += 1;
+            if (call === 1) {
+              return makeResponse(req, {
+                semanticStatus: 'DEGRADED',
+                semanticFailureReason: 'BATCH1_COMPILER_TIMEOUT',
+              });
+            }
+            return makeResponse(req, {
+              versionInfo: { ...VERSION_INFO, typescriptVersion: '5.8.3' },
+              semanticStatus: 'FULL',
+              semanticFailureReason: null,
+            });
+          }),
+        },
+        readBlobs: async () => [
+          { objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' },
+          { objectSha: SHA_2, sizeBytes: 5, content: 'y=2;\n' },
+        ],
+      },
+    });
+
+    expect(out.status).toBe('completed');
+    expect(state.indexRow.semanticStatus).toBe('DEGRADED');
+    expect(state.indexRow.semanticFailureReason).toContain('BATCH1_COMPILER_TIMEOUT');
+  });
+
+  it('executes cleanupGenerationChildRows in strict FK-safe deletion order', async () => {
+    const deletedTables: string[] = [];
+    const fakePrisma = {
+      $executeRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        const sql = strings.join(' ');
+        const match = /DELETE FROM\s+([a-z_]+)/i.exec(sql);
+        if (match?.[1]) {
+          deletedTables.push(match[1]);
+        }
+        return 0;
+      }),
+    } as unknown as PrismaClient;
+
+    await cleanupGenerationChildRows(fakePrisma, {
+      indexId: INDEX_ID,
+      generation: 1,
+      batchSize: 100,
+    });
+
+    expect(deletedTables).toEqual([
+      'repository_index_diagnostics',
+      'repository_symbol_edges',
+      'repository_semantic_projects',
+      'repository_module_edges',
+      'repository_index_file_outcomes',
+      'repository_symbols',
+      'repository_index_batches',
+    ]);
   });
 });

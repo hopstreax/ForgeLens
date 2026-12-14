@@ -18,6 +18,7 @@ describe('config', () => {
     expect(parsed.REDIS_URL).toBe('redis://localhost:6379');
     expect(parsed.WORKER_HEALTH_PORT).toBe(3002);
     expect(parsed.WORKER_CONCURRENCY).toBe(1);
+    expect(parsed.INVENTORY_VERSION).toBe('1.1.0');
   });
 
   it('throws a clear error when required env vars are missing', () => {
