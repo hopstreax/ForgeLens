@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  MAX_SEMANTIC_STDIN_BYTES,
   type SemanticSubprocessRequest,
   SemanticSubprocessRequestSchema,
   type SemanticSubprocessResponse,
@@ -16,6 +17,7 @@ const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 
 export type SemanticSubprocessErrorCode =
+  | 'SEMANTIC_INPUT_TOO_LARGE'
   | 'SEMANTIC_TIMEOUT'
   | 'SEMANTIC_CANCELLED'
   | 'SEMANTIC_SPAWN_FAILED'
@@ -118,14 +120,23 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
   });
 
   if (process.platform === 'win32') {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // Ignore already-exited child
-    }
+    // Run taskkill /T /F BEFORE direct child.kill so the Windows process tree is intact
     await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      timeout: 1_000,
-    }).catch(() => undefined);
+      timeout: 2_000,
+    }).catch(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already-exited child
+      }
+    });
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already-exited child
+      }
+    }
     await Promise.race([waitForExit, new Promise<void>((r) => setTimeout(r, 500))]);
     return;
   }
@@ -174,6 +185,14 @@ export async function runSemanticSubprocess(
   const validatedRequest = SemanticSubprocessRequestSchema.parse(options.request);
   const { limits } = validatedRequest;
   const serializedInput = JSON.stringify(validatedRequest);
+  const inputByteLength = Buffer.byteLength(serializedInput, 'utf8');
+  if (inputByteLength > MAX_SEMANTIC_STDIN_BYTES) {
+    throw new SemanticSubprocessError(
+      'SEMANTIC_INPUT_TOO_LARGE',
+      `Serialized semantic request size ${inputByteLength} exceeds limit ${MAX_SEMANTIC_STDIN_BYTES}`,
+      false,
+    );
+  }
   const sanitizedEnv = buildSanitizedSemanticEnv(options.baseEnv);
 
   const cmd = options.commandOverride ?? resolveDefaultWorkerCommand(limits.maxOldSpaceMb);

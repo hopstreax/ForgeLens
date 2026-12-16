@@ -524,6 +524,221 @@ export const SemanticSubprocessConfigFileSchema = z.object({
   content: z.string(),
 });
 
+export const SemanticResolutionReasonSchema = z.enum([
+  'RELATIVE_MODULE_RESOLVED',
+  'PATH_ALIAS_RESOLVED',
+  'WORKSPACE_PACKAGE_RESOLVED',
+  'PACKAGE_EXPORT_RESOLVED',
+  'PACKAGE_IMPORT_RESOLVED',
+  'DIRECT_DECLARATION',
+  'RESOLVED_OVERLOAD',
+  'ALIASED_EXPORT_RESOLVED',
+  'NAMESPACE_MEMBER_RESOLVED',
+  'DECLARED_PACKAGE_DEPENDENCY',
+  'EXTERNAL_DECLARATION_RESOLVED',
+  'NODE_BUILTIN_MODULE',
+  'TS_LIB_DECLARATION',
+  'SIDE_EFFECT_IMPORT',
+  'UNRESOLVED_RELATIVE_MODULE',
+  'UNRESOLVED_BARE_SPECIFIER',
+  'UNRESOLVED_PATH_ALIAS',
+  'UNRESOLVED_WORKSPACE_PACKAGE',
+  'UNRESOLVED_EXPORT_BINDING',
+  'UNRESOLVED_SYMBOL_ALIGNMENT',
+  'AMBIGUOUS_MODULE_TARGET',
+  'AMBIGUOUS_EXPORT_STAR',
+  'AMBIGUOUS_DECLARATION',
+  'REEXPORT_CYCLE',
+  'REEXPORT_DEPTH_LIMIT',
+  'DYNAMIC_SPECIFIER',
+  'MISSING_EXTERNAL_TYPES',
+  'UNSUPPORTED_MODULE_RESOLUTION',
+  'UNSUPPORTED_SYNTAX',
+]);
+export type SemanticResolutionReason = z.infer<typeof SemanticResolutionReasonSchema>;
+
+export interface CanonicalSymbolEdgeIdentityInput {
+  sourceFilePath: string;
+  sourceSymbolId: string | null;
+  edgeKind: SymbolEdgeKind;
+  resolutionStatus: SemanticResolutionStatus;
+  targetFilePath: string | null;
+  targetSymbolId: string | null;
+  externalPackage: string | null;
+  rawName: string;
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
+function normalizeEdgeRepoPath(rawPath: string): string {
+  return rawPath.replaceAll('\\', '/').replace(/^\/+/, '');
+}
+
+export function serializeCanonicalSymbolEdgeIdentity(
+  input: CanonicalSymbolEdgeIdentityInput,
+): string {
+  return JSON.stringify([
+    SEMANTIC_CONTRACT_VERSION,
+    normalizeEdgeRepoPath(input.sourceFilePath),
+    input.sourceSymbolId,
+    input.edgeKind,
+    input.resolutionStatus,
+    input.targetFilePath !== null ? normalizeEdgeRepoPath(input.targetFilePath) : null,
+    input.targetSymbolId,
+    input.externalPackage,
+    input.rawName,
+    input.startLine,
+    input.startColumn,
+    input.endLine,
+    input.endColumn,
+  ]);
+}
+
+/**
+ * Computes the deterministic 64-char SHA-256 `edgeId` for a semantic symbol edge.
+ */
+export function computeCanonicalSymbolEdgeId(input: CanonicalSymbolEdgeIdentityInput): string {
+  return createHash('sha256')
+    .update(serializeCanonicalSymbolEdgeIdentity(input), 'utf8')
+    .digest('hex');
+}
+
+export const SemanticStructuralSymbolRefSchema = z.object({
+  symbolId: SymbolIdSchema,
+  filePath: z.string().min(1),
+  kind: SymbolKindSchema,
+  name: z.string().min(1),
+  startLine: z.number().int().positive(),
+  startColumn: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  endColumn: z.number().int().positive(),
+});
+export type SemanticStructuralSymbolRef = z.infer<typeof SemanticStructuralSymbolRefSchema>;
+
+export const ResolvedModuleBindingSchema = z
+  .object({
+    sourceFilePath: z.string().min(1),
+    rawSpecifier: z.string().min(1).nullable(),
+    resolutionStatus: SemanticResolutionStatusSchema,
+    resolutionReason: SemanticResolutionReasonSchema,
+    resolvedTargetPath: z.string().min(1).nullable(),
+    externalPackage: z.string().min(1).nullable(),
+    declaredPackage: z.string().min(1).nullable().default(null),
+    startLine: z.number().int().positive(),
+    startColumn: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    endColumn: z.number().int().positive(),
+  })
+  .superRefine((val, ctx) => {
+    if (
+      val.endLine < val.startLine ||
+      (val.endLine === val.startLine && val.endColumn <= val.startColumn)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Module binding span must be ordered and non-empty',
+        path: ['endLine'],
+      });
+    }
+    if (val.resolutionStatus === 'RESOLVED_INTERNAL' && val.resolvedTargetPath === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'resolvedTargetPath is required when resolutionStatus is RESOLVED_INTERNAL',
+        path: ['resolvedTargetPath'],
+      });
+    }
+    if (val.resolutionStatus !== 'RESOLVED_INTERNAL' && val.resolvedTargetPath !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'resolvedTargetPath must be null unless resolutionStatus is RESOLVED_INTERNAL',
+        path: ['resolvedTargetPath'],
+      });
+    }
+    if (val.resolutionStatus === 'RESOLVED_EXTERNAL' && val.externalPackage === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'externalPackage is required when resolutionStatus is RESOLVED_EXTERNAL',
+        path: ['externalPackage'],
+      });
+    }
+    if (val.resolutionStatus !== 'RESOLVED_EXTERNAL' && val.externalPackage !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'externalPackage must be null unless resolutionStatus is RESOLVED_EXTERNAL',
+        path: ['externalPackage'],
+      });
+    }
+  });
+export type ResolvedModuleBinding = z.infer<typeof ResolvedModuleBindingSchema>;
+
+export const ExtractedSemanticEdgeSchema = z
+  .object({
+    edgeId: Sha256HexSchema,
+    edgeKind: SymbolEdgeKindSchema,
+    sourceFilePath: z.string().min(1),
+    sourceSymbolId: SymbolIdSchema.nullable(),
+    targetFilePath: z.string().min(1).nullable(),
+    targetSymbolId: SymbolIdSchema.nullable(),
+    externalPackage: z.string().min(1).nullable(),
+    rawName: z.string().min(1),
+    resolutionStatus: SemanticResolutionStatusSchema,
+    resolutionReason: SemanticResolutionReasonSchema.nullable(),
+    startLine: z.number().int().positive(),
+    startColumn: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    endColumn: z.number().int().positive(),
+    semanticSource: SemanticSourceSchema,
+  })
+  .superRefine((val, ctx) => {
+    if (
+      val.endLine < val.startLine ||
+      (val.endLine === val.startLine && val.endColumn <= val.startColumn)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Semantic edge span must be ordered and non-empty',
+        path: ['endLine'],
+      });
+    }
+    if (
+      val.resolutionStatus === 'RESOLVED_INTERNAL' &&
+      (val.targetFilePath === null || val.targetSymbolId === null)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'targetFilePath and targetSymbolId are required for RESOLVED_INTERNAL edges',
+        path: ['targetSymbolId'],
+      });
+    }
+    if (
+      val.resolutionStatus !== 'RESOLVED_INTERNAL' &&
+      (val.targetFilePath !== null || val.targetSymbolId !== null)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'targetFilePath and targetSymbolId must be null unless RESOLVED_INTERNAL',
+        path: ['targetSymbolId'],
+      });
+    }
+    if (val.resolutionStatus === 'RESOLVED_EXTERNAL' && val.externalPackage === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'externalPackage is required for RESOLVED_EXTERNAL edges',
+        path: ['externalPackage'],
+      });
+    }
+    if (val.resolutionStatus !== 'RESOLVED_EXTERNAL' && val.externalPackage !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'externalPackage must be null unless RESOLVED_EXTERNAL',
+        path: ['externalPackage'],
+      });
+    }
+  });
+export type ExtractedSemanticEdge = z.infer<typeof ExtractedSemanticEdgeSchema>;
+
 export const SemanticSubprocessRequestSchema = z.object({
   projectKey: z.string().min(1),
   configPath: z.string().min(1).nullable(),
@@ -531,6 +746,7 @@ export const SemanticSubprocessRequestSchema = z.object({
   compilerOptions: z.record(z.unknown()),
   sourceFiles: z.array(SemanticSubprocessSourceFileSchema),
   configFiles: z.array(SemanticSubprocessConfigFileSchema),
+  structuralSymbols: z.array(SemanticStructuralSymbolRefSchema).default([]),
   limits: SemanticResourceLimitsSchema,
 });
 export type SemanticSubprocessRequest = z.infer<typeof SemanticSubprocessRequestSchema>;
@@ -551,6 +767,8 @@ export const SemanticSubprocessResponseSchema = z.object({
   status: SemanticEnrichmentStatusSchema,
   failureReason: z.string().min(1).nullable(),
   programFileCount: z.number().int().nonnegative(),
+  moduleResolutions: z.array(ResolvedModuleBindingSchema).default([]),
+  symbolEdges: z.array(ExtractedSemanticEdgeSchema).default([]),
   diagnostics: z.array(SemanticSubprocessDiagnosticSchema),
   durationMs: z.number().int().nonnegative(),
 });

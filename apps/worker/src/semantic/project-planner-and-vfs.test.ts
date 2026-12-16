@@ -200,13 +200,22 @@ describe('Strict dual-root VirtualFileSystem & CompilerHost isolation', () => {
   let sentinelDir: string;
   let sentinelEnvPath: string;
   let sentinelTsPath: string;
+  let sentinelSymlinkPath: string;
+  let symlinkCreated = false;
 
   beforeAll(async () => {
     sentinelDir = await fs.mkdtemp(path.join(os.tmpdir(), 'forgelens-vfs-sentinel-'));
     sentinelEnvPath = path.join(sentinelDir, '.env');
     sentinelTsPath = path.join(sentinelDir, 'host-secret.ts');
+    sentinelSymlinkPath = path.join(sentinelDir, 'linked-secret.ts');
     await fs.writeFile(sentinelEnvPath, 'SECRET_TOKEN=super_secret_value\n', 'utf8');
     await fs.writeFile(sentinelTsPath, 'export const SECRET = "do-not-read";\n', 'utf8');
+    try {
+      await fs.symlink(sentinelTsPath, sentinelSymlinkPath);
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
   });
 
   afterAll(async () => {
@@ -243,6 +252,16 @@ describe('Strict dual-root VirtualFileSystem & CompilerHost isolation', () => {
     expect(host.getEnvironmentVariable?.('PATH')).toBeUndefined();
     expect(host.getSourceFile(sentinelTsPath, ts.ScriptTarget.ES2022)).toBeUndefined();
     expect(host.getSourceFile('../../../etc/passwd', ts.ScriptTarget.ES2022)).toBeUndefined();
+    expect(() => host.writeFile?.(`${VIRTUAL_REPO_ROOT}/out.js`, 'evil', false)).toThrow(
+      /strictly read-only/,
+    );
+    if (symlinkCreated) {
+      expect(vfs.fileExists(sentinelSymlinkPath)).toBe(false);
+      expect(vfs.readFile(sentinelSymlinkPath)).toBeUndefined();
+      expect(host.getSourceFile(sentinelSymlinkPath, ts.ScriptTarget.ES2022)).toBeUndefined();
+    } else {
+      console.warn('[symlink-test] OS symlink creation skipped due to unprivileged environment');
+    }
 
     const program = ts.createProgram([`${VIRTUAL_REPO_ROOT}/src/index.ts`], opts, host);
     const sourceFiles = program.getSourceFiles().map((s) => s.fileName);
@@ -250,7 +269,7 @@ describe('Strict dual-root VirtualFileSystem & CompilerHost isolation', () => {
     expect(sourceFiles.some((f) => f.startsWith(`${VIRTUAL_TS_LIB_ROOT}/lib`))).toBe(true);
     expect(sourceFiles.some((f) => f.includes('node_modules'))).toBe(false);
     expect(ts.getPreEmitDiagnostics(program)).toHaveLength(0);
-  });
+  }, 15_000);
 });
 
 describe('Bounded virtual snapshot loader', () => {

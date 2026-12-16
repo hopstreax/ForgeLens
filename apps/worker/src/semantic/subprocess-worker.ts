@@ -1,14 +1,19 @@
 import ts from 'typescript';
+import {
+  buildPackageIndex,
+  extractModuleAndBindingEdges,
+  resolveWorkspaceExportVirtualFile,
+} from './module-resolver.js';
 import { classifyVirtualPath, toVirtualRepoPath } from './path-utils.js';
 import {
   getSemanticAdapterVersionInfo,
+  MAX_SEMANTIC_STDIN_BYTES,
   type SemanticSubprocessDiagnostic,
   SemanticSubprocessRequestSchema,
   type SemanticSubprocessResponse,
 } from './subprocess-contracts.js';
 import { createVirtualCompilerHost, createVirtualFileSystem } from './virtual-host.js';
 
-const MAX_STDIN_BYTES = 32 * 1024 * 1024;
 const MAX_EMITTED_DIAGNOSTICS = 200;
 
 async function readBoundedStdin(maxBytes: number): Promise<Buffer> {
@@ -81,6 +86,8 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
       status: 'SKIPPED',
       failureReason: null,
       programFileCount: 0,
+      moduleResolutions: [],
+      symbolEdges: [],
       diagnostics: [],
       durationMs: Math.max(0, Date.now() - startedMs),
     };
@@ -105,20 +112,46 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
   delete (normalizedOptions as Record<string, unknown>)['plugins'];
 
   const host = createVirtualCompilerHost(vfs, normalizedOptions);
+  const { workspaceByName } = buildPackageIndex(request.configFiles);
+  host.resolveModuleNames = (moduleNames, containingFile, _reused, _redirected, opts) =>
+    moduleNames.map((spec) => {
+      const res = ts.resolveModuleName(spec, containingFile, opts, host);
+      if (res.resolvedModule) return res.resolvedModule;
+      const wsFile = resolveWorkspaceExportVirtualFile(spec, workspaceByName, opts, host);
+      if (wsFile) {
+        return { resolvedFileName: wsFile, isExternalLibraryImport: false };
+      }
+      return undefined;
+    });
+
   const rootNames = request.sourceFiles.map((sf) => toVirtualRepoPath(sf.path));
   const program = ts.createProgram(rootNames, normalizedOptions, host);
 
-  // Touch type checker to ensure program binding & type system initialize cleanly
-  program.getTypeChecker();
+  const checker = program.getTypeChecker();
+
+  const extraction = extractModuleAndBindingEdges({
+    program,
+    checker,
+    vfs,
+    compilerOptions: normalizedOptions,
+    compilerHost: host,
+    configFiles: request.configFiles,
+    structuralSymbols: request.structuralSymbols,
+    maxEdgesPerFile: request.limits.maxEdgesPerFile,
+  });
 
   const rawDiags = [
     ...program.getConfigFileParsingDiagnostics(),
     ...program.getOptionsDiagnostics(),
     ...program.getSyntacticDiagnostics(),
     ...program.getSemanticDiagnostics(),
-  ].slice(0, MAX_EMITTED_DIAGNOSTICS);
+  ];
 
-  const diagnostics = rawDiags.map(mapTsDiagnostic);
+  const diagnostics = [...extraction.diagnostics, ...rawDiags.map(mapTsDiagnostic)].slice(
+    0,
+    MAX_EMITTED_DIAGNOSTICS,
+  );
+
   const programFileCount = program
     .getSourceFiles()
     .filter((sf) => classifyVirtualPath(sf.fileName).root === 'REPO').length;
@@ -126,9 +159,11 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
   return {
     projectKey: request.projectKey,
     versionInfo,
-    status: 'FULL',
-    failureReason: null,
+    status: extraction.truncated ? 'DEGRADED' : 'FULL',
+    failureReason: extraction.truncated ? 'SEMANTIC_EDGE_LIMIT_EXCEEDED' : null,
     programFileCount,
+    moduleResolutions: extraction.moduleResolutions,
+    symbolEdges: extraction.symbolEdges,
     diagnostics,
     durationMs: Math.max(0, Date.now() - startedMs),
   };
@@ -136,7 +171,7 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
 
 async function main(): Promise<void> {
   try {
-    const rawBuf = await readBoundedStdin(MAX_STDIN_BYTES);
+    const rawBuf = await readBoundedStdin(MAX_SEMANTIC_STDIN_BYTES);
     const response = executeSemanticSubprocessRequest(rawBuf.toString('utf8'));
     const out = JSON.stringify(response);
     process.stdout.write(out, 'utf8', () => {

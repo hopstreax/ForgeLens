@@ -12,6 +12,8 @@ import {
 } from '@forgelens/contracts';
 import ts from 'typescript';
 
+export const MAX_SEMANTIC_STDIN_BYTES = 32 * 1024 * 1024;
+
 export {
   type SemanticSubprocessDiagnostic,
   type SemanticSubprocessRequest,

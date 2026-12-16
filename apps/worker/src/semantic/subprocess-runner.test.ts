@@ -1,6 +1,9 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { DEFAULT_SEMANTIC_RESOURCE_LIMITS } from '@forgelens/contracts';
 import { describe, expect, it } from 'vitest';
-import { getSemanticAdapterVersionInfo } from './subprocess-contracts.js';
+import { getSemanticAdapterVersionInfo, MAX_SEMANTIC_STDIN_BYTES } from './subprocess-contracts.js';
 import {
   buildSanitizedSemanticEnv,
   runSemanticSubprocess,
@@ -29,6 +32,7 @@ function makeBaseRequest() {
       },
     ],
     configFiles: [{ path: 'tsconfig.json', objectSha: SHA_2, content: '{}' }],
+    structuralSymbols: [],
     limits: { ...DEFAULT_SEMANTIC_RESOURCE_LIMITS, projectTimeoutMs: 15_000 },
   };
 }
@@ -165,5 +169,83 @@ describe('Isolated Node.js semantic subprocess runner', () => {
         },
       }),
     ).rejects.toMatchObject({ code: 'SEMANTIC_VERSION_MISMATCH' });
+
+    // 8. Pre-spawn oversized stdin rejection
+    await expect(
+      runSemanticSubprocess({
+        request: {
+          ...base,
+          sourceFiles: [
+            {
+              path: 'src/huge.ts',
+              objectSha: SHA_1,
+              language: 'typescript',
+              content: 'x'.repeat(MAX_SEMANTIC_STDIN_BYTES + 1024),
+            },
+          ],
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'SEMANTIC_INPUT_TOO_LARGE' });
   }, 20_000);
+
+  it('terminates both child and spawned grandchild process on cancellation', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'forgelens-tree-test-'));
+    const pidFile = path.join(tmpDir, 'pids.json');
+    const base = makeBaseRequest();
+
+    const childScript = [
+      'const { spawn } = require("node:child_process");',
+      'const fs = require("node:fs");',
+      'const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000);"], { stdio: "ignore" });',
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ childPid: process.pid, grandchildPid: gc.pid }));`,
+      'setTimeout(() => {}, 60000);',
+    ].join(' ');
+
+    try {
+      const ac = new AbortController();
+      const runPromise = runSemanticSubprocess({
+        request: { ...base, limits: { ...base.limits, projectTimeoutMs: 10_000 } },
+        signal: ac.signal,
+        commandOverride: {
+          command: process.execPath,
+          args: ['-e', childScript],
+        },
+      });
+
+      // Wait until child has spawned grandchild and written both PIDs
+      let pids: { childPid: number; grandchildPid: number } | null = null;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          const raw = await fs.readFile(pidFile, 'utf8');
+          pids = JSON.parse(raw) as { childPid: number; grandchildPid: number };
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      expect(pids).not.toBeNull();
+
+      ac.abort();
+      await expect(runPromise).rejects.toMatchObject({ code: 'SEMANTIC_CANCELLED' });
+
+      // Give OS a brief window to finalize process-table cleanup, then verify both PIDs are dead
+      const checkDead = async (pid: number): Promise<boolean> => {
+        for (let i = 0; i < 20; i += 1) {
+          try {
+            process.kill(pid, 0);
+            await new Promise((r) => setTimeout(r, 25));
+          } catch {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      expect(await checkDead(pids!.childPid)).toBe(true);
+      expect(await checkDead(pids!.grandchildPid)).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  }, 15_000);
 });

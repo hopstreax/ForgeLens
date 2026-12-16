@@ -286,8 +286,10 @@ export function createVirtualCompilerHost(
     getDefaultLibLocation: () => VIRTUAL_TS_LIB_ROOT,
     getDefaultLibFileName: (options) =>
       `${VIRTUAL_TS_LIB_ROOT}/${ts.getDefaultLibFileName(options)}`,
-    writeFile: () => {
-      // Strictly read-only virtual host; emit is always disabled.
+    writeFile: (fileName) => {
+      throw new Error(
+        `VirtualCompilerHost is strictly read-only; unexpected emit attempt to '${fileName}'`,
+      );
     },
     getCurrentDirectory: () => VIRTUAL_REPO_ROOT,
     getCanonicalFileName: (fileName) => fileName,
