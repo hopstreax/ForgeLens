@@ -1,7 +1,6 @@
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import {
-  computeCanonicalSymbolEdgeId,
   type ExtractedSemanticEdge,
   type ResolvedModuleBinding,
   type SemanticResolutionReason,
@@ -11,6 +10,7 @@ import {
 import ts from 'typescript';
 import { classifyVirtualPath } from './path-utils.js';
 import type { SemanticConfigFileInput } from './project-planner.js';
+import { SemanticEdgeCollector } from './semantic-collector.js';
 import type { SemanticSubprocessDiagnostic } from './subprocess-contracts.js';
 import { getNodeSpan1Based, StructuralSymbolIndex } from './symbol-aligner.js';
 import type { VirtualFileSystem } from './virtual-host.js';
@@ -363,10 +363,10 @@ export function resolveModuleSpecifierWithEvidence(options: {
   };
 }
 
-type AliasWalkResult =
+export type AliasWalkResult =
   { status: 'RESOLVED'; symbol: ts.Symbol } | { status: 'CYCLE' } | { status: 'DEPTH_LIMIT' };
 
-function followAliasChain(symbol: ts.Symbol, checker: ts.TypeChecker): AliasWalkResult {
+export function followAliasChain(symbol: ts.Symbol, checker: ts.TypeChecker): AliasWalkResult {
   let current = symbol;
   const visited = new Set<ts.Symbol>();
   let hops = 0;
@@ -406,6 +406,7 @@ export function extractModuleAndBindingEdges(options: {
   configFiles: readonly SemanticConfigFileInput[];
   structuralSymbols: readonly SemanticStructuralSymbolRef[];
   maxEdgesPerFile: number;
+  collector?: SemanticEdgeCollector;
 }): ModuleExtractionOutput {
   const {
     program,
@@ -418,13 +419,11 @@ export function extractModuleAndBindingEdges(options: {
     maxEdgesPerFile,
   } = options;
 
+  const collector = options.collector ?? new SemanticEdgeCollector(maxEdgesPerFile);
   const symbolIndex = new StructuralSymbolIndex(structuralSymbols);
   const { byDir: packageByDir, workspaceByName, workspaceNames } = buildPackageIndex(configFiles);
 
   const moduleResolutions: ResolvedModuleBinding[] = [];
-  const symbolEdges: ExtractedSemanticEdge[] = [];
-  const diagnostics: SemanticSubprocessDiagnostic[] = [];
-  let truncated = false;
 
   const repoSourceFiles = program
     .getSourceFiles()
@@ -439,48 +438,11 @@ export function extractModuleAndBindingEdges(options: {
   for (const { sf, classified } of repoSourceFiles) {
     if (classified.root !== 'REPO') continue;
     const sourceFilePath = classified.repoPath;
-    let fileEdgeCount = 0;
-    let fileTruncated = false;
 
     const pushSymbolEdge = (
       edgeInput: Omit<ExtractedSemanticEdge, 'edgeId' | 'semanticSource'>,
     ) => {
-      if (fileTruncated) return;
-      if (fileEdgeCount >= maxEdgesPerFile) {
-        fileTruncated = true;
-        truncated = true;
-        diagnostics.push({
-          filePath: sourceFilePath,
-          severity: 'ERROR',
-          code: 'SEMANTIC_EDGE_LIMIT_EXCEEDED',
-          message: `Semantic edge count exceeded limit ${maxEdgesPerFile} in '${sourceFilePath}'`,
-          startLine: edgeInput.startLine,
-          startColumn: edgeInput.startColumn,
-        });
-        return;
-      }
-
-      const edgeId = computeCanonicalSymbolEdgeId({
-        sourceFilePath: edgeInput.sourceFilePath,
-        sourceSymbolId: edgeInput.sourceSymbolId,
-        edgeKind: edgeInput.edgeKind,
-        resolutionStatus: edgeInput.resolutionStatus,
-        targetFilePath: edgeInput.targetFilePath,
-        targetSymbolId: edgeInput.targetSymbolId,
-        externalPackage: edgeInput.externalPackage,
-        rawName: edgeInput.rawName,
-        startLine: edgeInput.startLine,
-        startColumn: edgeInput.startColumn,
-        endLine: edgeInput.endLine,
-        endColumn: edgeInput.endColumn,
-      });
-
-      symbolEdges.push({
-        ...edgeInput,
-        edgeId,
-        semanticSource: 'TS_COMPILER_API',
-      });
-      fileEdgeCount += 1;
+      collector.pushEdge(edgeInput);
     };
 
     const emitBoundSymbolEdge = (params: {
@@ -947,5 +909,10 @@ export function extractModuleAndBindingEdges(options: {
     }
   }
 
-  return { moduleResolutions, symbolEdges, diagnostics, truncated };
+  return {
+    moduleResolutions,
+    symbolEdges: collector.getEdges(),
+    diagnostics: collector.getDiagnostics(),
+    truncated: collector.isTruncated,
+  };
 }

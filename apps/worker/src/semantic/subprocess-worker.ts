@@ -5,6 +5,8 @@ import {
   resolveWorkspaceExportVirtualFile,
 } from './module-resolver.js';
 import { classifyVirtualPath, toVirtualRepoPath } from './path-utils.js';
+import { extractCallAndReferenceEdges } from './reference-extractor.js';
+import { SemanticEdgeCollector } from './semantic-collector.js';
 import {
   getSemanticAdapterVersionInfo,
   MAX_SEMANTIC_STDIN_BYTES,
@@ -128,8 +130,9 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
   const program = ts.createProgram(rootNames, normalizedOptions, host);
 
   const checker = program.getTypeChecker();
+  const collector = new SemanticEdgeCollector(request.limits.maxEdgesPerFile);
 
-  const extraction = extractModuleAndBindingEdges({
+  const moduleOutput = extractModuleAndBindingEdges({
     program,
     checker,
     vfs,
@@ -138,6 +141,14 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
     configFiles: request.configFiles,
     structuralSymbols: request.structuralSymbols,
     maxEdgesPerFile: request.limits.maxEdgesPerFile,
+    collector,
+  });
+
+  extractCallAndReferenceEdges({
+    program,
+    checker,
+    structuralSymbols: request.structuralSymbols,
+    collector,
   });
 
   const rawDiags = [
@@ -147,7 +158,7 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
     ...program.getSemanticDiagnostics(),
   ];
 
-  const diagnostics = [...extraction.diagnostics, ...rawDiags.map(mapTsDiagnostic)].slice(
+  const diagnostics = [...collector.getDiagnostics(), ...rawDiags.map(mapTsDiagnostic)].slice(
     0,
     MAX_EMITTED_DIAGNOSTICS,
   );
@@ -159,11 +170,11 @@ export function executeSemanticSubprocessRequest(rawJson: string): SemanticSubpr
   return {
     projectKey: request.projectKey,
     versionInfo,
-    status: extraction.truncated ? 'DEGRADED' : 'FULL',
-    failureReason: extraction.truncated ? 'SEMANTIC_EDGE_LIMIT_EXCEEDED' : null,
+    status: collector.isTruncated ? 'DEGRADED' : 'FULL',
+    failureReason: collector.isTruncated ? 'SEMANTIC_EDGE_LIMIT_EXCEEDED' : null,
     programFileCount,
-    moduleResolutions: extraction.moduleResolutions,
-    symbolEdges: extraction.symbolEdges,
+    moduleResolutions: moduleOutput.moduleResolutions,
+    symbolEdges: collector.getEdges(),
     diagnostics,
     durationMs: Math.max(0, Date.now() - startedMs),
   };
