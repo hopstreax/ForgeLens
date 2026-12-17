@@ -100,11 +100,28 @@ function resolveDefaultWorkerCommand(maxOldSpaceMb: number): {
   };
 }
 
-async function terminateProcessTree(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === code
+  );
+}
 
+function signalPosixProcessGroup(pid: number, signal: NodeJS.Signals | 0): 'signaled' | 'esrch' {
+  try {
+    process.kill(-pid, signal);
+    return 'signaled';
+  } catch (err) {
+    if (isErrnoCode(err, 'ESRCH')) {
+      return 'esrch';
+    }
+    throw err;
+  }
+}
+
+export async function terminateProcessTree(child: ChildProcess): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) {
     return;
@@ -120,6 +137,9 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
   });
 
   if (process.platform === 'win32') {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
     // Run taskkill /T /F BEFORE direct child.kill so the Windows process tree is intact
     await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
       timeout: 2_000,
@@ -141,25 +161,35 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
     return;
   }
 
-  try {
-    child.kill('SIGTERM');
-  } catch {
+  // On POSIX, target the dedicated process group (-pid) created via `detached: true`
+  // independently of direct-child exit state so descendants cannot outlive the parent.
+  if (signalPosixProcessGroup(pid, 'SIGTERM') === 'esrch') {
     return;
   }
 
-  const exitedGracefully = await Promise.race([
-    waitForExit.then(() => true),
-    new Promise<boolean>((r) => setTimeout(() => r(false), 500)),
-  ]);
+  const graceDeadline = Date.now() + 500;
+  await Promise.race([waitForExit, new Promise<void>((r) => setTimeout(r, 500))]);
 
-  if (!exitedGracefully) {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // Ignore already-exited child
+  // If the direct child exited early, poll the process group until either all
+  // descendants exit (ESRCH) or the SIGTERM grace period expires.
+  while (Date.now() < graceDeadline) {
+    if (signalPosixProcessGroup(pid, 0) === 'esrch') {
+      return;
     }
-    await Promise.race([waitForExit, new Promise<void>((r) => setTimeout(r, 1_000))]);
+    await new Promise<void>((r) =>
+      setTimeout(r, Math.min(20, Math.max(1, graceDeadline - Date.now()))),
+    );
   }
+
+  if (signalPosixProcessGroup(pid, 0) === 'esrch') {
+    return;
+  }
+
+  if (signalPosixProcessGroup(pid, 'SIGKILL') === 'esrch') {
+    return;
+  }
+
+  await Promise.race([waitForExit, new Promise<void>((r) => setTimeout(r, 1_000))]);
 }
 
 export interface RunSemanticSubprocessOptions {
@@ -203,6 +233,10 @@ export async function runSemanticSubprocess(
       cwd: restrictedCwd,
       env: sanitizedEnv,
       shell: false,
+      // On POSIX, create a dedicated process group (pgid === child.pid) so process-tree
+      // termination via `-pid` reaches all descendants. Keep `detached: false` on Windows
+      // where `taskkill /T` handles trees and `windowsHide` suppresses console windows.
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -226,7 +260,18 @@ export async function runSemanticSubprocess(
           child.stdin.destroy();
           child.stdout.destroy();
           child.stderr.destroy();
-          void terminateProcessTree(child).finally(() => reject(err));
+          void terminateProcessTree(child)
+            .catch((termErr: unknown) => {
+              const detail = termErr instanceof Error ? termErr.message : String(termErr);
+              if (err.cause === undefined) {
+                err.cause = termErr;
+              }
+              process.emitWarning(
+                `Failed to terminate semantic subprocess tree: ${detail}`,
+                'SemanticSubprocessCleanupWarning',
+              );
+            })
+            .finally(() => reject(err));
         };
 
         const onAbort = () => {
