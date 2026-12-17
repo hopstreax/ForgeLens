@@ -102,6 +102,8 @@ interface FakeIndexRow {
   claimToken: string | null;
   leaseExpiresAt: Date | null;
   effectiveVersionHash: string | null;
+  structuralVersionHash?: string | null;
+  semanticVersionHash?: string | null;
   startedAt: Date | null;
   semanticStatus?: string | null;
   semanticFailureReason?: string | null;
@@ -253,6 +255,11 @@ function makeFakePrisma(state: FakeDbState): PrismaClient {
       ),
     },
     repositorySymbol: {
+      findMany: vi.fn(async ({ where }: { where: { indexId: string; generation: number } }) =>
+        state.symbols.filter(
+          (s) => s.indexId === where.indexId && s.generation === where.generation,
+        ),
+      ),
       createMany: vi.fn(
         async ({ data }: { data: Array<{ indexId: string; generation: number }> }) => {
           state.symbols.push(...data);
@@ -266,6 +273,30 @@ function makeFakePrisma(state: FakeDbState): PrismaClient {
           ).length,
       ),
     },
+    repositorySymbolEdge: {
+      createMany: vi.fn(async ({ data }: { data: unknown[] }) => ({ count: data.length })),
+      count: vi.fn(async () => 0),
+    },
+    repositorySemanticProject: (() => {
+      const rows: Array<{
+        indexId: string;
+        generation: number;
+        projectKey: string;
+        status: string;
+        failureReason: string | null;
+        edgeCount: number;
+      }> = [];
+      return {
+        findUnique: vi.fn(async () => null),
+        create: vi.fn(async ({ data }: { data: (typeof rows)[number] }) => {
+          rows.push(data);
+          return data;
+        }),
+        findMany: vi.fn(async ({ where }: { where: { indexId: string; generation: number } }) =>
+          rows.filter((r) => r.indexId === where.indexId && r.generation === where.generation),
+        ),
+      };
+    })(),
     repositoryModuleEdge: {
       createMany: vi.fn(
         async ({ data }: { data: Array<{ indexId: string; generation: number }> }) => {
@@ -320,6 +351,8 @@ function makeFakePrisma(state: FakeDbState): PrismaClient {
       })),
     },
     repositoryIndexBatch: tx.repositoryIndexBatch,
+    repositorySymbol: tx.repositorySymbol,
+    repositorySemanticProject: tx.repositorySemanticProject,
     $transaction: vi.fn(async (cb: (client: typeof tx) => Promise<unknown>) => cb(tx)),
     $executeRaw: vi.fn(async () => 0),
     $queryRaw: vi.fn(async () => []),
@@ -964,44 +997,90 @@ describe('processRepositoryIndexing reliability', () => {
     expect(state.indexRow.status).toBe('COMPLETED');
   });
 
-  it('preserves DEGRADED semantic status when batch 1 is DEGRADED and batch 2 is FULL', async () => {
+  it('preserves DEGRADED semantic status when project 1 is DEGRADED and project 2 is FULL', async () => {
     const state = baseState([
-      { path: 'a.ts', objectSha: SHA_1, language: 'typescript', sizeBytes: 5 },
-      { path: 'b.ts', objectSha: SHA_2, language: 'typescript', sizeBytes: 5 },
+      {
+        path: 'packages/a/a.ts',
+        objectSha: SHA_1,
+        language: 'typescript',
+        sizeBytes: 5,
+        included: true,
+        category: 'SOURCE',
+      } as unknown as FakeDbState['inventoryFiles'][number],
+      {
+        path: 'packages/b/b.ts',
+        objectSha: SHA_2,
+        language: 'typescript',
+        sizeBytes: 5,
+        included: true,
+        category: 'SOURCE',
+      } as unknown as FakeDbState['inventoryFiles'][number],
     ]);
+    state.inventoryFiles.push(
+      {
+        path: 'packages/a/tsconfig.json',
+        objectSha: '4'.repeat(40),
+        language: null,
+        sizeBytes: 12,
+        included: true,
+        category: 'CONFIG',
+      } as unknown as FakeDbState['inventoryFiles'][number],
+      {
+        path: 'packages/b/tsconfig.json',
+        objectSha: '5'.repeat(40),
+        language: null,
+        sizeBytes: 12,
+        included: true,
+        category: 'CONFIG',
+      } as unknown as FakeDbState['inventoryFiles'][number],
+    );
     const prisma = makeFakePrisma(state);
 
-    let call = 0;
     const out = await processRepositoryIndexing(makeJob(), prisma, logger, {
-      config: { snapshotStorageDir: './tmp', batchMaxFiles: 1 },
+      config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
       deps: {
         analyzerClient: {
           getVersion: vi.fn(async () => VERSION_INFO),
-          analyzeSymbols: vi.fn(async (req) => {
-            call += 1;
-            if (call === 1) {
-              return makeResponse(req, {
-                semanticStatus: 'DEGRADED',
-                semanticFailureReason: 'BATCH1_COMPILER_TIMEOUT',
-              });
-            }
-            return makeResponse(req, {
-              versionInfo: { ...VERSION_INFO, typescriptVersion: '5.8.3' },
-              semanticStatus: 'FULL',
-              semanticFailureReason: null,
-            });
-          }),
+          analyzeSymbols: vi.fn(async (req) => makeResponse(req)),
         },
-        readBlobs: async () => [
-          { objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' },
-          { objectSha: SHA_2, sizeBytes: 5, content: 'y=2;\n' },
-        ],
+        runSemanticSubprocess: vi.fn(async (opts) => ({
+          projectKey: opts.request.projectKey,
+          versionInfo: {
+            semanticContractVersion: 'v2' as const,
+            semanticAdapterVersion: '0.1.0',
+            semanticNormalizationVersion: '1.0.0',
+            typescriptVersion: '5.9.3',
+            semanticVersionHash: opts.request.expectedSemanticVersionHash,
+          },
+          status:
+            opts.request.projectKey === 'packages/a/tsconfig.json'
+              ? ('DEGRADED' as const)
+              : ('FULL' as const),
+          failureReason:
+            opts.request.projectKey === 'packages/a/tsconfig.json'
+              ? 'PROJECT_A_COMPILER_TIMEOUT'
+              : null,
+          programFileCount: 1,
+          moduleResolutions: [],
+          symbolEdges: [],
+          diagnostics: [],
+          durationMs: 5,
+        })),
+        readBlobs: async ({ objectShas }) =>
+          objectShas.map((sha) => ({
+            objectSha: sha,
+            sizeBytes: 12,
+            content:
+              sha === '4'.repeat(40) || sha === '5'.repeat(40)
+                ? '{"include":["**/*"]}'
+                : 'export const x = 1;\n',
+          })),
       },
     });
 
     expect(out.status).toBe('completed');
     expect(state.indexRow.semanticStatus).toBe('DEGRADED');
-    expect(state.indexRow.semanticFailureReason).toContain('BATCH1_COMPILER_TIMEOUT');
+    expect(state.indexRow.semanticFailureReason).toContain('PROJECT_A_COMPILER_TIMEOUT');
   });
 
   it('executes cleanupGenerationChildRows in strict FK-safe deletion order', async () => {

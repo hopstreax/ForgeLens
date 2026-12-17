@@ -129,6 +129,28 @@ export function computeEffectiveVersionHash(components: AnalyzerVersionComponent
   return createHash('sha256').update(serialized, 'utf8').digest('hex');
 }
 
+export interface CombinedEffectiveVersionInput {
+  contractVersion: typeof INDEXING_CONTRACT_VERSION;
+  structuralVersionHash: string;
+  semanticVersionHash: string;
+  enableCompilerEnrichment: boolean;
+}
+
+/**
+ * Computes the combined effective version hash across structural analyzer identity,
+ * semantic compiler adapter identity, and enrichment enablement so incompatible
+ * index or semantic results cannot be silently reused.
+ */
+export function computeCombinedEffectiveVersionHash(input: CombinedEffectiveVersionInput): string {
+  const serialized = JSON.stringify([
+    input.contractVersion,
+    input.structuralVersionHash,
+    input.semanticVersionHash,
+    input.enableCompilerEnrichment,
+  ]);
+  return createHash('sha256').update(serialized, 'utf8').digest('hex');
+}
+
 export const ExtractedSymbolSchema = z
   .object({
     symbolId: SymbolIdSchema,

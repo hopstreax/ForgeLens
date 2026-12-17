@@ -4,6 +4,8 @@ import {
   type AnalyzeSymbolsRequest,
   type AnalyzeSymbolsResponse,
   type AnalyzerVersionInfo,
+  computeCanonicalSymbolEdgeId,
+  computeCanonicalSymbolId,
   OUTBOX_EVENT_INDEXING_REQUESTED,
 } from '@forgelens/contracts';
 import { createPrismaClient, type PrismaClient } from '@forgelens/database';
@@ -13,6 +15,8 @@ import { computeBatchDigest, computeSplitBatchIndex } from '../indexing/batch-pl
 import { cleanupOldGenerations, sweepStaleIndexGenerations } from '../indexing/cleanup.js';
 import { buildIndexingJobId } from '../outbox/dispatcher.js';
 import { recoverExpiredIndexes } from '../outbox/recovery.js';
+import { getSemanticAdapterVersionInfo } from '../semantic/subprocess-contracts.js';
+import { runSemanticSubprocess, SemanticSubprocessError } from '../semantic/subprocess-runner.js';
 import { ActiveLeaseHeldError } from './repository-ingestion.js';
 import { findVisibleCompletedIndex, processRepositoryIndexing } from './repository-indexing.js';
 import { processRepositoryInventory } from './repository-inventory.js';
@@ -1191,4 +1195,1161 @@ describe('repository-indexing PostgreSQL integration', () => {
       await prisma.repository.delete({ where: { id: repo.id } });
     }
   });
+
+  it('persists semantic projects and edges atomically via real subprocess, replays safely after crash, and enforces generation fencing', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: false });
+    const cfgA = '1'.repeat(40);
+    const srcA1 = '2'.repeat(40);
+    const srcA2 = '3'.repeat(40);
+    const cfgB = '4'.repeat(40);
+    const srcB1 = '5'.repeat(40);
+
+    const filesBySha: Record<string, string> = {
+      [cfgA]: JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+        },
+        include: ['src/**/*'],
+      }),
+      [srcA1]:
+        'import { helper } from "./helper.js";\nexport function main() { return helper(); }\n',
+      [srcA2]: 'export function helper(): number { return 42; }\n',
+      [cfgB]: JSON.stringify({
+        compilerOptions: { strict: true, target: 'ES2022' },
+        include: ['src/**/*'],
+      }),
+      [srcB1]: 'export function pkgB(): string { return "b"; }\n',
+    };
+
+    try {
+      await prisma.repositoryInventoryFile.createMany({
+        data: [
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/a/tsconfig.json',
+            objectSha: cfgA,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgA]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/a/src/main.ts',
+            objectSha: srcA1,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[srcA1]!.length,
+            language: 'typescript',
+            category: 'SOURCE',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/a/src/helper.ts',
+            objectSha: srcA2,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[srcA2]!.length,
+            language: 'typescript',
+            category: 'SOURCE',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/b/tsconfig.json',
+            objectSha: cfgB,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgB]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/b/src/index.ts',
+            objectSha: srcB1,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[srcB1]!.length,
+            language: 'typescript',
+            category: 'SOURCE',
+            included: true,
+          },
+        ],
+      });
+
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: { status: 'COMPLETED', eligibleCount: 5 },
+      });
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'QUEUED',
+          generation: 1,
+        },
+      });
+
+      const symMain = computeCanonicalSymbolId({
+        filePath: 'packages/a/src/main.ts',
+        scopePath: [],
+        kind: 'FUNCTION',
+        name: 'main',
+        overloadIndex: 0,
+      });
+      const symHelper = computeCanonicalSymbolId({
+        filePath: 'packages/a/src/helper.ts',
+        scopePath: [],
+        kind: 'FUNCTION',
+        name: 'helper',
+        overloadIndex: 0,
+      });
+      const symPkgB = computeCanonicalSymbolId({
+        filePath: 'packages/b/src/index.ts',
+        scopePath: [],
+        kind: 'FUNCTION',
+        name: 'pkgB',
+        overloadIndex: 0,
+      });
+
+      const makeAnalyzerClient = () => ({
+        getVersion: async () => VERSION_INFO,
+        analyzeSymbols: async (req: AnalyzeSymbolsRequest): Promise<AnalyzeSymbolsResponse> => {
+          const symbols: AnalyzeSymbolsResponse['symbols'] = [];
+          for (const f of req.files) {
+            if (f.path === 'packages/a/src/main.ts') {
+              symbols.push({
+                symbolId: symMain,
+                revisionId: rev.id,
+                filePath: f.path,
+                name: 'main',
+                fullyQualifiedName: 'main',
+                kind: 'FUNCTION',
+                visibility: 'PUBLIC',
+                isExported: true,
+                isDefaultExport: false,
+                parentSymbolId: null,
+                overloadIndex: 0,
+                signature: 'main()',
+                parameters: [],
+                returnType: null,
+                startLine: 2,
+                startColumn: 1,
+                endLine: 2,
+                endColumn: 42,
+                language: 'typescript',
+                syntaxSource: 'TREE_SITTER',
+                semanticSource: null,
+                analyzerVersion: '0.1.0',
+              });
+            } else if (f.path === 'packages/a/src/helper.ts') {
+              symbols.push({
+                symbolId: symHelper,
+                revisionId: rev.id,
+                filePath: f.path,
+                name: 'helper',
+                fullyQualifiedName: 'helper',
+                kind: 'FUNCTION',
+                visibility: 'PUBLIC',
+                isExported: true,
+                isDefaultExport: false,
+                parentSymbolId: null,
+                overloadIndex: 0,
+                signature: 'helper()',
+                parameters: [],
+                returnType: 'number',
+                startLine: 1,
+                startColumn: 1,
+                endLine: 1,
+                endColumn: 45,
+                language: 'typescript',
+                syntaxSource: 'TREE_SITTER',
+                semanticSource: null,
+                analyzerVersion: '0.1.0',
+              });
+            } else if (f.path === 'packages/b/src/index.ts') {
+              symbols.push({
+                symbolId: symPkgB,
+                revisionId: rev.id,
+                filePath: f.path,
+                name: 'pkgB',
+                fullyQualifiedName: 'pkgB',
+                kind: 'FUNCTION',
+                visibility: 'PUBLIC',
+                isExported: true,
+                isDefaultExport: false,
+                parentSymbolId: null,
+                overloadIndex: 0,
+                signature: 'pkgB()',
+                parameters: [],
+                returnType: 'string',
+                startLine: 1,
+                startColumn: 1,
+                endLine: 1,
+                endColumn: 45,
+                language: 'typescript',
+                syntaxSource: 'TREE_SITTER',
+                semanticSource: null,
+                analyzerVersion: '0.1.0',
+              });
+            }
+          }
+          return {
+            contractVersion: 'v1',
+            revisionId: req.revisionId,
+            commitSha: req.commitSha,
+            indexId: req.indexId,
+            generation: req.generation,
+            versionInfo: VERSION_INFO,
+            semanticStatus: 'SKIPPED',
+            semanticFailureReason: null,
+            indexedFileCount: req.files.length,
+            symbols,
+            moduleEdges: [],
+            diagnostics: [],
+            durationMs: 3,
+          };
+        },
+      });
+
+      const readBlobs = async ({ objectShas }: { objectShas: readonly string[] }) =>
+        objectShas.map((sha) => ({
+          objectSha: sha,
+          sizeBytes: filesBySha[sha]!.length,
+          content: filesBySha[sha]!,
+        }));
+
+      // 1. Simulate crash after Project A completes and before Project B finishes
+      let semanticInvocations: string[] = [];
+      await expect(
+        processRepositoryIndexing(
+          {
+            id: buildIndexingJobId(index.id, 1),
+            data: {
+              schemaVersion: 'v1',
+              indexId: index.id,
+              inventoryId: inv.id,
+              revisionId: rev.id,
+              repositoryId: repo.id,
+              commitSha: COMMIT_SHA,
+              analyzerVersion: '0.1.0',
+              generation: 1,
+              outboxEventId: randomUUID(),
+            },
+            opts: { attempts: 3 },
+            attemptsMade: 0,
+          } as unknown as Job,
+          prisma,
+          logger,
+          {
+            config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+            deps: {
+              analyzerClient: makeAnalyzerClient(),
+              readBlobs,
+              runSemanticSubprocess: async (opts) => {
+                semanticInvocations.push(opts.request.projectKey);
+                if (opts.request.projectKey === 'packages/b/tsconfig.json') {
+                  throw new SemanticSubprocessError(
+                    'SEMANTIC_TIMEOUT',
+                    'simulated crash/timeout',
+                    true,
+                  );
+                }
+                return runSemanticSubprocess(opts);
+              },
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'SEMANTIC_TIMEOUT' });
+
+      expect(semanticInvocations).toEqual([
+        'packages/a/tsconfig.json',
+        'packages/b/tsconfig.json',
+        'packages/b/tsconfig.json',
+        'packages/b/tsconfig.json',
+      ]);
+
+      // Project A is already durably persisted, while index is QUEUED (not visible as COMPLETED)
+      const midProjects = await prisma.repositorySemanticProject.findMany({
+        where: { indexId: index.id, generation: 1 },
+      });
+      expect(midProjects).toHaveLength(1);
+      expect(midProjects[0]!.projectKey).toBe('packages/a/tsconfig.json');
+      expect(await findVisibleCompletedIndex(prisma, rev.id, '0.1.0')).toBeNull();
+
+      // 2. Retry same generation: Project A must replay from ledger without invoking subprocess
+      semanticInvocations = [];
+      const completed = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(index.id, 1),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 1,
+            outboxEventId: randomUUID(),
+          },
+          opts: { attempts: 3 },
+          attemptsMade: 1,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+          deps: {
+            analyzerClient: makeAnalyzerClient(),
+            readBlobs,
+            runSemanticSubprocess: async (opts) => {
+              semanticInvocations.push(opts.request.projectKey);
+              return runSemanticSubprocess(opts);
+            },
+          },
+        },
+      );
+
+      expect(completed.status).toBe('completed');
+      expect(completed.semanticStatus).toBe('FULL');
+      expect(completed.semanticProjectCount).toBe(2);
+      expect(completed.semanticFailedProjectCount).toBe(0);
+      expect(completed.symbolEdgeCount).toBeGreaterThanOrEqual(2);
+      // Only Project B executed on retry; Project A replayed from PostgreSQL ledger
+      expect(semanticInvocations).toEqual(['packages/b/tsconfig.json']);
+
+      const visible = await findVisibleCompletedIndex(prisma, rev.id, '0.1.0');
+      expect(visible).not.toBeNull();
+      expect(visible!.index.structuralVersionHash).toBe(VERSION_INFO.effectiveVersionHash);
+      expect(visible!.index.semanticVersionHash).toBe(
+        getSemanticAdapterVersionInfo().semanticVersionHash,
+      );
+      expect(visible!.index.symbolEdgeCount).toBe(visible!.symbolEdges.length);
+      expect(visible!.semanticProjects).toHaveLength(2);
+      expect(
+        visible!.symbolEdges.some(
+          (e) =>
+            e.edgeKind === 'CALLS' &&
+            e.sourceSymbolId === symMain &&
+            e.targetSymbolId === symHelper &&
+            e.resolutionStatus === 'RESOLVED_INTERNAL',
+        ),
+      ).toBe(true);
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  }, 30_000);
+
+  it('rolls back semantic edges atomically on ledger persistence failure and fences stale generation workers', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+
+    try {
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: { status: 'COMPLETED', eligibleCount: 1 },
+      });
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'QUEUED',
+          generation: 1,
+        },
+      });
+
+      const symId = computeCanonicalSymbolId({
+        filePath: 'src/index.ts',
+        scopePath: [],
+        kind: 'FUNCTION',
+        name: 'fn',
+        overloadIndex: 0,
+      });
+      const edgeId = computeCanonicalSymbolEdgeId({
+        sourceFilePath: 'src/index.ts',
+        sourceSymbolId: symId,
+        edgeKind: 'CALLS',
+        resolutionStatus: 'RESOLVED_INTERNAL',
+        targetFilePath: 'src/index.ts',
+        targetSymbolId: symId,
+        externalPackage: null,
+        rawName: 'fn',
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 10,
+      });
+
+      // Simulate generation advancing (lease stolen) mid-semantic-subprocess
+      const outcome = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(index.id, 1),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 1,
+            outboxEventId: randomUUID(),
+          },
+          opts: { attempts: 1 },
+          attemptsMade: 0,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+          deps: {
+            analyzerClient: {
+              getVersion: async () => VERSION_INFO,
+              analyzeSymbols: async (req) => ({
+                contractVersion: 'v1',
+                revisionId: req.revisionId,
+                commitSha: req.commitSha,
+                indexId: req.indexId,
+                generation: req.generation,
+                versionInfo: VERSION_INFO,
+                semanticStatus: 'SKIPPED',
+                semanticFailureReason: null,
+                indexedFileCount: 1,
+                symbols: [
+                  {
+                    symbolId: symId,
+                    revisionId: rev.id,
+                    filePath: 'src/index.ts',
+                    name: 'fn',
+                    fullyQualifiedName: 'fn',
+                    kind: 'FUNCTION',
+                    visibility: 'PUBLIC',
+                    isExported: true,
+                    isDefaultExport: false,
+                    parentSymbolId: null,
+                    overloadIndex: 0,
+                    signature: 'fn()',
+                    parameters: [],
+                    returnType: null,
+                    startLine: 1,
+                    startColumn: 1,
+                    endLine: 1,
+                    endColumn: 30,
+                    language: 'typescript',
+                    syntaxSource: 'TREE_SITTER',
+                    semanticSource: null,
+                    analyzerVersion: '0.1.0',
+                  },
+                ],
+                moduleEdges: [],
+                diagnostics: [],
+                durationMs: 2,
+              }),
+            },
+            readBlobs: async () => [
+              { objectSha: BLOB_SHA, sizeBytes: 30, content: 'export function fn() { fn(); }\n' },
+            ],
+            runSemanticSubprocess: async (opts) => {
+              // Steal ownership to generation 2 while subprocess is "running"
+              await prisma.repositoryIndex.update({
+                where: { id: index.id },
+                data: { generation: 2, status: 'QUEUED', claimToken: null, leaseExpiresAt: null },
+              });
+              return {
+                projectKey: opts.request.projectKey,
+                versionInfo: getSemanticAdapterVersionInfo(),
+                status: 'FULL',
+                failureReason: null,
+                programFileCount: 1,
+                moduleResolutions: [],
+                symbolEdges: [
+                  {
+                    edgeId,
+                    edgeKind: 'CALLS',
+                    sourceFilePath: 'src/index.ts',
+                    sourceSymbolId: symId,
+                    targetFilePath: 'src/index.ts',
+                    targetSymbolId: symId,
+                    externalPackage: null,
+                    rawName: 'fn',
+                    resolutionStatus: 'RESOLVED_INTERNAL',
+                    resolutionReason: 'DIRECT_DECLARATION',
+                    startLine: 1,
+                    startColumn: 1,
+                    endLine: 1,
+                    endColumn: 10,
+                    semanticSource: 'TS_COMPILER_API',
+                  },
+                ],
+                diagnostics: [],
+                durationMs: 4,
+              };
+            },
+          },
+        },
+      );
+
+      expect(outcome).toEqual({ status: 'skipped', reason: 'lease_lost' });
+      const gen1Edges = await prisma.repositorySymbolEdge.count({
+        where: { indexId: index.id, generation: 1 },
+      });
+      const gen1Projects = await prisma.repositorySemanticProject.count({
+        where: { indexId: index.id, generation: 1 },
+      });
+      expect(gen1Edges).toBe(0);
+      expect(gen1Projects).toBe(0);
+
+      const latest = await prisma.repositoryIndex.findUniqueOrThrow({ where: { id: index.id } });
+      expect(latest.generation).toBe(2);
+      expect(latest.status).toBe('QUEUED');
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  });
+
+  it('rolls back semantic edges atomically when diagnostic persistence fails mid-transaction', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+
+    try {
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: { status: 'COMPLETED', eligibleCount: 1 },
+      });
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'QUEUED',
+          generation: 1,
+        },
+      });
+
+      const symId = computeCanonicalSymbolId({
+        filePath: 'src/index.ts',
+        scopePath: [],
+        kind: 'FUNCTION',
+        name: 'fn',
+        overloadIndex: 0,
+      });
+      const edgeId = computeCanonicalSymbolEdgeId({
+        sourceFilePath: 'src/index.ts',
+        sourceSymbolId: symId,
+        edgeKind: 'CALLS',
+        resolutionStatus: 'RESOLVED_INTERNAL',
+        targetFilePath: 'src/index.ts',
+        targetSymbolId: symId,
+        externalPackage: null,
+        rawName: 'fn',
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 10,
+      });
+
+      let edgeInsertedInTx = false;
+      const wrappedPrisma = new Proxy(prisma, {
+        get(target, prop, receiver) {
+          if (prop === '$transaction') {
+            return async (cb: (tx: unknown) => Promise<unknown>) =>
+              target.$transaction(async (tx) => {
+                const txProxy = new Proxy(tx, {
+                  get(txTarget, txProp, txReceiver) {
+                    if (txProp === 'repositorySymbolEdge') {
+                      return new Proxy(txTarget.repositorySymbolEdge, {
+                        get(eTarget, eProp, eReceiver) {
+                          if (eProp === 'createMany') {
+                            return async (...args: Parameters<typeof eTarget.createMany>) => {
+                              const res = await eTarget.createMany(...args);
+                              edgeInsertedInTx = true;
+                              return res;
+                            };
+                          }
+                          return Reflect.get(eTarget, eProp, eReceiver);
+                        },
+                      });
+                    }
+                    if (txProp === 'repositoryIndexDiagnostic') {
+                      return new Proxy(txTarget.repositoryIndexDiagnostic, {
+                        get(dTarget, dProp, dReceiver) {
+                          if (dProp === 'createMany') {
+                            return async () => {
+                              throw new Error('Injected mid-transaction diagnostic failure');
+                            };
+                          }
+                          return Reflect.get(dTarget, dProp, dReceiver);
+                        },
+                      });
+                    }
+                    return Reflect.get(txTarget, txProp, txReceiver);
+                  },
+                });
+                return cb(txProxy);
+              });
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+      await expect(
+        processRepositoryIndexing(
+          {
+            id: buildIndexingJobId(index.id, 1),
+            data: {
+              schemaVersion: 'v1',
+              indexId: index.id,
+              inventoryId: inv.id,
+              revisionId: rev.id,
+              repositoryId: repo.id,
+              commitSha: COMMIT_SHA,
+              analyzerVersion: '0.1.0',
+              generation: 1,
+              outboxEventId: randomUUID(),
+            },
+            opts: { attempts: 1 },
+            attemptsMade: 0,
+          } as unknown as Job,
+          wrappedPrisma,
+          logger,
+          {
+            config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+            deps: {
+              analyzerClient: {
+                getVersion: async () => VERSION_INFO,
+                analyzeSymbols: async (req) => ({
+                  contractVersion: 'v1',
+                  revisionId: req.revisionId,
+                  commitSha: req.commitSha,
+                  indexId: req.indexId,
+                  generation: req.generation,
+                  versionInfo: VERSION_INFO,
+                  semanticStatus: 'SKIPPED',
+                  semanticFailureReason: null,
+                  indexedFileCount: 1,
+                  symbols: [
+                    {
+                      symbolId: symId,
+                      revisionId: rev.id,
+                      filePath: 'src/index.ts',
+                      name: 'fn',
+                      fullyQualifiedName: 'fn',
+                      kind: 'FUNCTION',
+                      visibility: 'PUBLIC',
+                      isExported: true,
+                      isDefaultExport: false,
+                      parentSymbolId: null,
+                      overloadIndex: 0,
+                      signature: 'fn()',
+                      parameters: [],
+                      returnType: null,
+                      startLine: 1,
+                      startColumn: 1,
+                      endLine: 1,
+                      endColumn: 30,
+                      language: 'typescript',
+                      syntaxSource: 'TREE_SITTER',
+                      semanticSource: null,
+                      analyzerVersion: '0.1.0',
+                    },
+                  ],
+                  moduleEdges: [],
+                  diagnostics: [],
+                  durationMs: 2,
+                }),
+              },
+              readBlobs: async () => [
+                { objectSha: BLOB_SHA, sizeBytes: 30, content: 'export function fn() { fn(); }\n' },
+              ],
+              runSemanticSubprocess: async (opts) => ({
+                projectKey: opts.request.projectKey,
+                versionInfo: getSemanticAdapterVersionInfo(),
+                status: 'FULL',
+                failureReason: null,
+                programFileCount: 1,
+                moduleResolutions: [],
+                symbolEdges: [
+                  {
+                    edgeId,
+                    edgeKind: 'CALLS',
+                    sourceFilePath: 'src/index.ts',
+                    sourceSymbolId: symId,
+                    targetFilePath: 'src/index.ts',
+                    targetSymbolId: symId,
+                    externalPackage: null,
+                    rawName: 'fn',
+                    resolutionStatus: 'RESOLVED_INTERNAL',
+                    resolutionReason: 'DIRECT_DECLARATION',
+                    startLine: 1,
+                    startColumn: 1,
+                    endLine: 1,
+                    endColumn: 10,
+                    semanticSource: 'TS_COMPILER_API',
+                  },
+                ],
+                diagnostics: [
+                  {
+                    filePath: 'src/index.ts',
+                    severity: 'INFO',
+                    code: 'TEST_DIAG',
+                    message: 'trigger diagnostic createMany',
+                    startLine: 1,
+                    startColumn: 1,
+                  },
+                ],
+                durationMs: 4,
+              }),
+            },
+          },
+        ),
+      ).rejects.toThrow(/Injected mid-transaction diagnostic failure/);
+
+      // Edge insert genuinely ran inside the transaction before the failure, and was rolled back
+      expect(edgeInsertedInTx).toBe(true);
+      expect(
+        await prisma.repositorySymbolEdge.count({ where: { indexId: index.id, generation: 1 } }),
+      ).toBe(0);
+      expect(
+        await prisma.repositorySemanticProject.count({
+          where: { indexId: index.id, generation: 1 },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.repositoryIndexDiagnostic.count({
+          where: { indexId: index.id, generation: 1, source: 'TS_COMPILER_API' },
+        }),
+      ).toBe(0);
+
+      const latest = await prisma.repositoryIndex.findUniqueOrThrow({ where: { id: index.id } });
+      expect(latest.status).toBe('FAILED');
+      expect(latest.claimToken).toBeNull();
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  });
+
+  it('persists planner DEGRADED and empty SKIPPED projects alongside FULL projects and aggregates deterministically', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: false });
+    const cfgCyclic = '1'.repeat(40);
+    const cfgEmpty = '2'.repeat(40);
+    const cfgFull = '3'.repeat(40);
+    const srcFull = '4'.repeat(40);
+
+    const filesBySha: Record<string, string> = {
+      [cfgCyclic]: JSON.stringify({ extends: './tsconfig.json', include: ['src/**/*'] }),
+      [cfgEmpty]: JSON.stringify({ include: ['nonexistent/**/*'] }),
+      [cfgFull]: JSON.stringify({ compilerOptions: { strict: true }, include: ['src/**/*'] }),
+      [srcFull]: 'export function ok(): number { return 1; }\n',
+    };
+
+    try {
+      await prisma.repositoryInventoryFile.createMany({
+        data: [
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/cyclic/tsconfig.json',
+            objectSha: cfgCyclic,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgCyclic]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/empty/tsconfig.json',
+            objectSha: cfgEmpty,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgEmpty]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/full/tsconfig.json',
+            objectSha: cfgFull,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgFull]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/full/src/index.ts',
+            objectSha: srcFull,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[srcFull]!.length,
+            language: 'typescript',
+            category: 'SOURCE',
+            included: true,
+          },
+        ],
+      });
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: { status: 'COMPLETED', eligibleCount: 4 },
+      });
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'QUEUED',
+          generation: 1,
+        },
+      });
+
+      const out = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(index.id, 1),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 1,
+            outboxEventId: randomUUID(),
+          },
+          opts: { attempts: 1 },
+          attemptsMade: 0,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+          deps: {
+            analyzerClient: {
+              getVersion: async () => VERSION_INFO,
+              analyzeSymbols: async (req) => ({
+                contractVersion: 'v1',
+                revisionId: req.revisionId,
+                commitSha: req.commitSha,
+                indexId: req.indexId,
+                generation: req.generation,
+                versionInfo: VERSION_INFO,
+                semanticStatus: 'SKIPPED',
+                semanticFailureReason: null,
+                indexedFileCount: req.files.length,
+                symbols: [],
+                moduleEdges: [],
+                diagnostics: [],
+                durationMs: 2,
+              }),
+            },
+            readBlobs: async ({ objectShas }) =>
+              objectShas.map((sha) => ({
+                objectSha: sha,
+                sizeBytes: filesBySha[sha]!.length,
+                content: filesBySha[sha]!,
+              })),
+            runSemanticSubprocess,
+          },
+        },
+      );
+
+      expect(out.status).toBe('completed');
+      expect(out.semanticStatus).toBe('DEGRADED');
+      expect(out.semanticProjectCount).toBe(3);
+      expect(out.semanticFailedProjectCount).toBe(1);
+
+      const projects = await prisma.repositorySemanticProject.findMany({
+        where: { indexId: index.id, generation: 1 },
+        orderBy: { projectKey: 'asc' },
+      });
+      expect(projects.map((p) => [p.projectKey, p.status])).toEqual([
+        ['packages/cyclic/tsconfig.json', 'DEGRADED'],
+        ['packages/empty/tsconfig.json', 'SKIPPED'],
+        ['packages/full/tsconfig.json', 'FULL'],
+      ]);
+      expect(projects[0]!.failureReason).toBeTruthy();
+      expect(projects[1]!.failureReason).toBeNull();
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  });
+
+  it('handles graceful shutdown during semantic execution as QUEUED and isolates/cleans cross-generation semantic rows', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: false });
+    const cfgA = '1'.repeat(40);
+    const srcA = '2'.repeat(40);
+    const cfgB = '3'.repeat(40);
+    const srcB = '4'.repeat(40);
+
+    const filesBySha: Record<string, string> = {
+      [cfgA]: JSON.stringify({ include: ['src/**/*'] }),
+      [srcA]: 'export function a(): number { return 1; }\n',
+      [cfgB]: JSON.stringify({ include: ['src/**/*'] }),
+      [srcB]: 'export function b(): number { return 2; }\n',
+    };
+
+    try {
+      await prisma.repositoryInventoryFile.createMany({
+        data: [
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/a/tsconfig.json',
+            objectSha: cfgA,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgA]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/a/src/index.ts',
+            objectSha: srcA,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[srcA]!.length,
+            language: 'typescript',
+            category: 'SOURCE',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/b/tsconfig.json',
+            objectSha: cfgB,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[cfgB]!.length,
+            language: null,
+            category: 'CONFIG',
+            included: true,
+          },
+          {
+            inventoryId: inv.id,
+            generation: 1,
+            path: 'packages/b/src/index.ts',
+            objectSha: srcB,
+            objectType: 'BLOB',
+            fileMode: '100644',
+            sizeBytes: filesBySha[srcB]!.length,
+            language: 'typescript',
+            category: 'SOURCE',
+            included: true,
+          },
+        ],
+      });
+      await prisma.repositoryInventory.update({
+        where: { id: inv.id },
+        data: { status: 'COMPLETED', eligibleCount: 4 },
+      });
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          inventoryId: inv.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          status: 'QUEUED',
+          generation: 1,
+        },
+      });
+
+      const readBlobs = async ({ objectShas }: { objectShas: readonly string[] }) =>
+        objectShas.map((sha) => ({
+          objectSha: sha,
+          sizeBytes: filesBySha[sha]!.length,
+          content: filesBySha[sha]!,
+        }));
+      const analyzerClient = {
+        getVersion: async () => VERSION_INFO,
+        analyzeSymbols: async (req: AnalyzeSymbolsRequest): Promise<AnalyzeSymbolsResponse> => ({
+          contractVersion: 'v1',
+          revisionId: req.revisionId,
+          commitSha: req.commitSha,
+          indexId: req.indexId,
+          generation: req.generation,
+          versionInfo: VERSION_INFO,
+          semanticStatus: 'SKIPPED',
+          semanticFailureReason: null,
+          indexedFileCount: req.files.length,
+          symbols: [],
+          moduleEdges: [],
+          diagnostics: [],
+          durationMs: 2,
+        }),
+      };
+
+      // 1. Graceful shutdown during Project B semantic execution
+      const shutdownController = new AbortController();
+      await expect(
+        processRepositoryIndexing(
+          {
+            id: buildIndexingJobId(index.id, 1),
+            data: {
+              schemaVersion: 'v1',
+              indexId: index.id,
+              inventoryId: inv.id,
+              revisionId: rev.id,
+              repositoryId: repo.id,
+              commitSha: COMMIT_SHA,
+              analyzerVersion: '0.1.0',
+              generation: 1,
+              outboxEventId: randomUUID(),
+            },
+            opts: { attempts: 3 },
+            attemptsMade: 0,
+          } as unknown as Job,
+          prisma,
+          logger,
+          {
+            shutdownSignal: shutdownController.signal,
+            config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+            deps: {
+              analyzerClient,
+              readBlobs,
+              runSemanticSubprocess: async (opts) => {
+                if (opts.request.projectKey === 'packages/b/tsconfig.json') {
+                  shutdownController.abort();
+                }
+                return runSemanticSubprocess(opts);
+              },
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INDEX_WORKER_SHUTDOWN' });
+
+      const afterShutdown = await prisma.repositoryIndex.findUniqueOrThrow({
+        where: { id: index.id },
+      });
+      expect(afterShutdown.status).toBe('QUEUED');
+      expect(afterShutdown.generation).toBe(1);
+      expect(
+        await prisma.repositorySemanticProject.count({
+          where: { indexId: index.id, generation: 1 },
+        }),
+      ).toBe(1);
+
+      // 2. Resume generation 1: Project A replays without duplicate rows, Project B completes
+      const gen1Invocations: string[] = [];
+      const gen1Res = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(index.id, 1),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 1,
+            outboxEventId: randomUUID(),
+          },
+          opts: { attempts: 3 },
+          attemptsMade: 1,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+          deps: {
+            analyzerClient,
+            readBlobs,
+            runSemanticSubprocess: async (opts) => {
+              gen1Invocations.push(opts.request.projectKey);
+              return runSemanticSubprocess(opts);
+            },
+          },
+        },
+      );
+      expect(gen1Res.status).toBe('completed');
+      expect(gen1Invocations).toEqual(['packages/b/tsconfig.json']);
+
+      // 3. Advance to generation 2 and re-run: must NOT reuse generation 1 semantic ledger rows
+      await prisma.repositoryIndex.update({
+        where: { id: index.id },
+        data: { generation: 2, status: 'QUEUED', claimToken: null, leaseExpiresAt: null },
+      });
+      const gen2Invocations: string[] = [];
+      const gen2Res = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(index.id, 2),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 2,
+            outboxEventId: randomUUID(),
+          },
+          opts: { attempts: 1 },
+          attemptsMade: 0,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+          deps: {
+            analyzerClient,
+            readBlobs,
+            runSemanticSubprocess: async (opts) => {
+              gen2Invocations.push(opts.request.projectKey);
+              return runSemanticSubprocess(opts);
+            },
+          },
+        },
+      );
+      expect(gen2Res.status).toBe('completed');
+      expect(gen2Invocations).toEqual(['packages/a/tsconfig.json', 'packages/b/tsconfig.json']);
+
+      // Generation 1 semantic rows were cleaned up by cleanupOldGenerations while generation 2 remains intact
+      expect(
+        await prisma.repositorySemanticProject.count({
+          where: { indexId: index.id, generation: 1 },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.repositorySemanticProject.count({
+          where: { indexId: index.id, generation: 2 },
+        }),
+      ).toBe(2);
+    } finally {
+      await prisma.repository.delete({ where: { id: repo.id } });
+    }
+  }, 30_000);
 });

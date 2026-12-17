@@ -6,9 +6,13 @@ import {
   type AnalyzeSymbolsRequest,
   type AnalyzeSymbolsResponse,
   type AnalyzerVersionInfo,
+  computeCombinedEffectiveVersionHash,
+  DEFAULT_SEMANTIC_RESOURCE_LIMITS,
   INDEXING_CONTRACT_VERSION,
   RepositoryIndexingJobPayloadSchema,
+  type SemanticResourceLimits,
   type SemanticStatusUnitResult,
+  type SemanticVersionInfo,
   type SupportedSourceLanguage,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
@@ -29,6 +33,14 @@ import {
 } from '../indexing/batch-planner.js';
 import { cleanupGenerationChildRows, cleanupOldGenerations } from '../indexing/cleanup.js';
 import { type GitBlobEntry, readGitBlobsBatch } from '../indexing/git-blob-reader.js';
+import {
+  runSemanticEnrichmentPhase,
+  type RunSemanticSubprocessFn,
+  SemanticFenceLostError,
+  SemanticOrchestrationError,
+} from '../semantic/semantic-orchestrator.js';
+import { getSemanticAdapterVersionInfo } from '../semantic/subprocess-contracts.js';
+import { SemanticSubprocessError } from '../semantic/subprocess-runner.js';
 import { ActiveLeaseHeldError } from './repository-ingestion.js';
 
 export interface IndexingWorkerConfig {
@@ -111,6 +123,8 @@ export interface IndexingAnalyzerPort {
 
 export interface ProcessIndexingDeps {
   analyzerClient?: IndexingAnalyzerPort;
+  getSemanticVersion?: () => SemanticVersionInfo;
+  runSemanticSubprocess?: RunSemanticSubprocessFn;
   readBlobs?: (options: {
     repoPath: string;
     objectShas: readonly string[];
@@ -143,6 +157,10 @@ export interface ProcessIndexingOutcome {
   skippedFileCount?: number;
   symbolCount?: number;
   edgeCount?: number;
+  symbolEdgeCount?: number;
+  semanticProjectCount?: number;
+  semanticFailedProjectCount?: number;
+  semanticStatus?: 'FULL' | 'DEGRADED' | 'SKIPPED';
   diagnosticCount?: number;
   batchCount?: number;
 }
@@ -575,14 +593,29 @@ export async function processRepositoryIndexing(
       );
     }
 
-    // 2. Discover & pin analyzer version before batch 0
+    // 2. Discover & pin structural, semantic, and combined effective version identities before batch 0
     const versionInfo = await analyzerClient.getVersion({
       signal: abortController.signal,
     });
-    const pinnedVersionHash = current.effectiveVersionHash ?? versionInfo.effectiveVersionHash;
+    const structuralVersionHash = versionInfo.effectiveVersionHash;
+    const semanticVersionInfo = (
+      options.deps?.getSemanticVersion ?? getSemanticAdapterVersionInfo
+    )();
+    const semanticVersionHash = semanticVersionInfo.semanticVersionHash;
+    const combinedEffectiveVersionHash = computeCombinedEffectiveVersionHash({
+      contractVersion: INDEXING_CONTRACT_VERSION,
+      structuralVersionHash,
+      semanticVersionHash,
+      enableCompilerEnrichment: config.enableCompilerEnrichment,
+    });
+
     if (
       current.effectiveVersionHash !== null &&
-      current.effectiveVersionHash !== versionInfo.effectiveVersionHash
+      (current.effectiveVersionHash !== combinedEffectiveVersionHash ||
+        (current.structuralVersionHash !== null &&
+          current.structuralVersionHash !== structuralVersionHash) ||
+        (current.semanticVersionHash !== null &&
+          current.semanticVersionHash !== semanticVersionHash))
     ) {
       throw new AnalyzerClientError(
         'ANALYZER_VERSION_MISMATCH',
@@ -600,7 +633,9 @@ export async function processRepositoryIndexing(
           claimToken,
         },
         data: {
-          effectiveVersionHash: pinnedVersionHash,
+          effectiveVersionHash: combinedEffectiveVersionHash,
+          structuralVersionHash,
+          semanticVersionHash,
         },
       });
       if (pinned.count !== 1) {
@@ -855,8 +890,6 @@ export async function processRepositoryIndexing(
       });
     };
 
-    const batchSemanticUnits: SemanticStatusUnitResult[] = [];
-
     const executeBatch = async (
       files: PlannableSourceFile[],
       rootIndex: number,
@@ -868,7 +901,7 @@ export async function processRepositoryIndexing(
       const batchDigest = computeBatchDigest({
         contractVersion: INDEXING_CONTRACT_VERSION,
         analyzerVersion: payload.analyzerVersion,
-        effectiveVersionHash: pinnedVersionHash,
+        effectiveVersionHash: structuralVersionHash,
         enableCompilerEnrichment: config.enableCompilerEnrichment,
         limits,
         files,
@@ -980,7 +1013,7 @@ export async function processRepositoryIndexing(
       while (true) {
         try {
           response = await analyzerClient.analyzeSymbols(request, {
-            expectedEffectiveVersionHash: pinnedVersionHash,
+            expectedEffectiveVersionHash: structuralVersionHash,
             signal: abortController.signal,
           });
           break;
@@ -1075,12 +1108,6 @@ export async function processRepositoryIndexing(
       }
 
       const orderedSymbols = orderSymbolsParentsFirst(response.symbols);
-
-      batchSemanticUnits.push({
-        key: `batch-${String(batchIndex).padStart(6, '0')}`,
-        status: response.semanticStatus,
-        failureReason: response.semanticFailureReason,
-      });
 
       // Persist batch ledger and all child records atomically with generation fencing
       await prisma.$transaction(async (tx) => {
@@ -1228,6 +1255,53 @@ export async function processRepositoryIndexing(
       await executeBatch(initialBatches[rootIndex]!, rootIndex, 1);
     }
 
+    // 5b. Project-scoped TypeScript Compiler API semantic enrichment (runs only after
+    // all structural batches complete and structural symbols are durable in PostgreSQL).
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const currentAttempt = (job.attemptsMade ?? 0) + 1;
+    const hasRemainingAttempts = currentAttempt < maxAttempts;
+
+    let semanticProjectUnits: SemanticStatusUnitResult[] = [];
+    if (config.enableCompilerEnrichment) {
+      const semanticLimits: SemanticResourceLimits = {
+        ...DEFAULT_SEMANTIC_RESOURCE_LIMITS,
+        projectTimeoutMs:
+          options.config?.compilerTimeoutMs ?? DEFAULT_SEMANTIC_RESOURCE_LIMITS.projectTimeoutMs,
+        maxFileBytes: config.maxFileBytes,
+        maxOldSpaceMb:
+          options.config?.compilerMaxOldSpaceMb ?? DEFAULT_SEMANTIC_RESOURCE_LIMITS.maxOldSpaceMb,
+      };
+      const semanticResult = await runSemanticEnrichmentPhase({
+        prisma,
+        logger,
+        indexId: payload.indexId,
+        generation: payload.generation,
+        claimToken,
+        bareRepoPath,
+        semanticVersionHash,
+        limits: semanticLimits,
+        inventoryFiles: inventoryFiles.map((f) => ({
+          path: f.path,
+          objectSha: f.objectSha,
+          language: f.language,
+          category: f.category,
+          included: f.included,
+          sizeBytes: f.sizeBytes,
+        })),
+        signal: abortController.signal,
+        checkControlState,
+        readBlobs,
+        ...(options.deps?.runSemanticSubprocess
+          ? { runSubprocess: options.deps.runSemanticSubprocess }
+          : {}),
+        sleep,
+        maxLocalRetries: config.maxLocalRetries,
+        retryBackoffBaseMs: config.retryBackoffBaseMs,
+        hasRemainingAttempts,
+      });
+      semanticProjectUnits = semanticResult.projectUnits;
+    }
+
     // 6. Finalize while heartbeat remains active so a slow finalization cannot expire its lease.
     // The finalization tx fences on (id, status='RUNNING', generation, claimToken), and
     // once committed we set `finalized = true` and drain any in-flight renewal cleanly.
@@ -1292,7 +1366,15 @@ export async function processRepositoryIndexing(
         }
       }
 
-      const [outcomes, symbolCount, edgeCount, diagnosticCount, batchCount] = await Promise.all([
+      const [
+        outcomes,
+        symbolCount,
+        edgeCount,
+        symbolEdgeCount,
+        persistedSemanticProjects,
+        diagnosticCount,
+        batchCount,
+      ] = await Promise.all([
         tx.repositoryIndexFileOutcome.findMany({
           where: { indexId: payload.indexId, generation: payload.generation },
           select: { status: true },
@@ -1302,6 +1384,19 @@ export async function processRepositoryIndexing(
         }),
         tx.repositoryModuleEdge.count({
           where: { indexId: payload.indexId, generation: payload.generation },
+        }),
+        tx.repositorySymbolEdge.count({
+          where: { indexId: payload.indexId, generation: payload.generation },
+        }),
+        tx.repositorySemanticProject.findMany({
+          where: { indexId: payload.indexId, generation: payload.generation },
+          select: {
+            projectKey: true,
+            status: true,
+            failureReason: true,
+            edgeCount: true,
+          },
+          orderBy: { projectKey: 'asc' },
         }),
         tx.repositoryIndexDiagnostic.count({
           where: { indexId: payload.indexId, generation: payload.generation },
@@ -1319,11 +1414,55 @@ export async function processRepositoryIndexing(
         );
       }
 
+      if (!config.enableCompilerEnrichment) {
+        if (persistedSemanticProjects.length > 0 || symbolEdgeCount > 0) {
+          throw new IndexingError(
+            'INDEX_COMPLETION_INCOMPLETE',
+            `Unexpected persisted semantic rows (${persistedSemanticProjects.length} projects, ${symbolEdgeCount} edges) while compiler enrichment is disabled`,
+            false,
+          );
+        }
+      } else {
+        const expectedKeys = new Set(semanticProjectUnits.map((u) => u.key));
+        const persistedKeys = new Set(persistedSemanticProjects.map((p) => p.projectKey));
+        if (
+          persistedSemanticProjects.length !== expectedKeys.size ||
+          persistedKeys.size !== persistedSemanticProjects.length ||
+          [...expectedKeys].some((k) => !persistedKeys.has(k)) ||
+          [...persistedKeys].some((k) => !expectedKeys.has(k))
+        ) {
+          throw new IndexingError(
+            'INDEX_COMPLETION_INCOMPLETE',
+            `Expected ${expectedKeys.size} persisted semantic projects but found ${persistedSemanticProjects.length}`,
+            false,
+          );
+        }
+
+        const ledgerEdgeSum = persistedSemanticProjects.reduce((sum, p) => sum + p.edgeCount, 0);
+        if (symbolEdgeCount !== ledgerEdgeSum) {
+          throw new IndexingError(
+            'INDEX_COUNT_MISMATCH',
+            `Persisted symbolEdgeCount=${symbolEdgeCount} does not match semantic project ledger sum=${ledgerEdgeSum}`,
+            false,
+          );
+        }
+      }
+
       const indexedFileCount = outcomes.filter((o) => o.status === 'INDEXED').length;
       const abortedFileCount = outcomes.filter((o) => o.status === 'ABORTED').length;
       const skippedFileCount = outcomes.length - indexedFileCount - abortedFileCount;
 
-      const aggregatedSemantic = aggregateSemanticStatus(batchSemanticUnits, { enabled: true });
+      const authoritativeSemanticUnits: SemanticStatusUnitResult[] = config.enableCompilerEnrichment
+        ? persistedSemanticProjects.map((p) => ({
+            key: p.projectKey,
+            status: p.status,
+            failureReason: p.failureReason,
+          }))
+        : [];
+
+      const aggregatedSemantic = aggregateSemanticStatus(authoritativeSemanticUnits, {
+        enabled: config.enableCompilerEnrichment,
+      });
 
       const updated = await tx.repositoryIndex.updateMany({
         where: {
@@ -1336,7 +1475,9 @@ export async function processRepositoryIndexing(
           status: 'COMPLETED',
           claimToken: null,
           leaseExpiresAt: null,
-          effectiveVersionHash: pinnedVersionHash,
+          effectiveVersionHash: combinedEffectiveVersionHash,
+          structuralVersionHash,
+          semanticVersionHash,
           semanticStatus: aggregatedSemantic.semanticStatus,
           semanticFailureReason: aggregatedSemantic.semanticFailureReason,
           eligibleFileCount: inventoryFiles.length,
@@ -1345,6 +1486,9 @@ export async function processRepositoryIndexing(
           skippedFileCount,
           symbolCount,
           edgeCount,
+          symbolEdgeCount,
+          semanticProjectCount: aggregatedSemantic.projectCount,
+          semanticFailedProjectCount: aggregatedSemantic.failedProjectCount,
           diagnosticCount,
           durationMs,
           completedAt: new Date(),
@@ -1363,6 +1507,10 @@ export async function processRepositoryIndexing(
         skippedFileCount,
         symbolCount,
         edgeCount,
+        symbolEdgeCount,
+        semanticProjectCount: aggregatedSemantic.projectCount,
+        semanticFailedProjectCount: aggregatedSemantic.failedProjectCount,
+        semanticStatus: aggregatedSemantic.semanticStatus,
         diagnosticCount,
         batchCount,
       };
@@ -1394,7 +1542,7 @@ export async function processRepositoryIndexing(
   } catch (err) {
     await drainAndStopHeartbeat();
 
-    if (err instanceof IndexFenceLostError) {
+    if (err instanceof IndexFenceLostError || err instanceof SemanticFenceLostError) {
       logger.warn(logCtx, 'Indexing ownership lost; exiting without mutating row');
       return { status: 'skipped', reason: 'lease_lost' };
     }
@@ -1412,11 +1560,14 @@ export async function processRepositoryIndexing(
       (callerCancelled ||
         (err instanceof IndexingError && err.cancelled) ||
         (err instanceof AnalyzerClientError && err.code === 'ANALYZER_CANCELLED') ||
+        (err instanceof SemanticSubprocessError && err.code === 'SEMANTIC_CANCELLED') ||
         (err instanceof GitExecutionError && err.code === 'GIT_BLOB_READ_ABORTED'));
 
     const errorCode =
       err instanceof IndexingError ||
       err instanceof AnalyzerClientError ||
+      err instanceof SemanticSubprocessError ||
+      err instanceof SemanticOrchestrationError ||
       err instanceof GitExecutionError
         ? err.code
         : 'INDEX_PROCESSING_ERROR';
@@ -1427,6 +1578,8 @@ export async function processRepositoryIndexing(
         !(err instanceof UnrecoverableError) &&
         ((err instanceof IndexingError && err.retryable) ||
           (err instanceof AnalyzerClientError && err.retryDisposition === 'RETRY_SAME_REQUEST') ||
+          (err instanceof SemanticSubprocessError && err.retryable) ||
+          (err instanceof SemanticOrchestrationError && err.retryable) ||
           (err instanceof GitExecutionError && err.retryable)));
 
     const maxAttempts = job.opts?.attempts ?? 1;
