@@ -115,6 +115,14 @@ enum GenerationRetentionStatus {
   PURGING
 }
 
+enum InvestigationStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
 enum IndexBatchStatus {
   COMPLETED
 }
@@ -224,8 +232,9 @@ model Repository {
   status        RepositoryStatus      @default(ACTIVE)
   createdAt     DateTime              @default(now()) @map("created_at")
   updatedAt     DateTime              @updatedAt @map("updated_at")
-  revisions     RepositoryRevision[]
-  ingestions    RepositoryIngestion[]
+  revisions      RepositoryRevision[]
+  ingestions     RepositoryIngestion[]
+  investigations Investigation[]
 
   @@unique([provider, owner, name])
   @@index([status])
@@ -254,7 +263,9 @@ model RepositoryRevision {
   inventories    RepositoryInventory[]
   indexes        RepositoryIndex[]
   ingestions     RepositoryIngestion[]
+  investigations Investigation[]
 
+  @@unique([id, repositoryId])
   @@unique([repositoryId, commitSha])
   @@index([repositoryId, snapshotStatus])
   @@index([snapshotStatus])
@@ -330,7 +341,9 @@ model RepositoryIndex {
   createdAt                DateTime                    @default(now()) @map("created_at")
   updatedAt                DateTime                    @updatedAt @map("updated_at")
   generations              RepositoryIndexGeneration[] @relation("IndexGenerations")
+  investigations           Investigation[]
 
+  @@unique([id, revisionId])
   @@unique([revisionId, analyzerVersion])
   @@unique([currentGenerationIndexId, currentGeneration])
   @@map("repository_indexes")
@@ -383,7 +396,9 @@ model RepositoryIndexGeneration {
   symbolEdges                RepositorySymbolEdge[]
   fileOutcomes               RepositoryIndexFileOutcome[]
   diagnostics                RepositoryIndexDiagnostic[]
+  investigations             Investigation[]
 
+  @@unique([id, indexId, generation, revisionId])
   @@unique([indexId, generation])
   @@index([indexId, status])
   @@index([status, leaseExpiresAt])
@@ -648,4 +663,43 @@ model RepositoryInventoryFile {
   @@unique([inventoryId, generation, path])
   @@index([inventoryId, included, category])
   @@map("repository_inventory_files")
+}
+
+/// User-submitted engineering investigation permanently pinned to a COMPLETED + RETAINED RepositoryIndexGeneration.
+model Investigation {
+  id               String                    @id @default(uuid())
+  repositoryId     String                    @map("repository_id")
+  repository       Repository                @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  revisionId       String                    @map("revision_id")
+  revision         RepositoryRevision        @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+  indexId          String                    @map("index_id")
+  index            RepositoryIndex           @relation(fields: [indexId, revisionId], references: [id, revisionId], onDelete: Cascade)
+  generationId     String                    @map("generation_id")
+  generation       Int
+  generationRecord RepositoryIndexGeneration @relation(fields: [generationId, indexId, generation, revisionId], references: [id, indexId, generation, revisionId], onDelete: Restrict, onUpdate: NoAction)
+  idempotencyKey   String                    @map("idempotency_key")
+  requestDigest    String                    @map("request_digest") @db.VarChar(64)
+  bugReport        String                    @map("bug_report")
+  status           InvestigationStatus       @default(QUEUED)
+  createdAt        DateTime                  @default(now()) @map("created_at")
+  updatedAt        DateTime                  @updatedAt @map("updated_at")
+  symptoms         InvestigationSymptom[]
+
+  @@unique([repositoryId, idempotencyKey])
+  @@index([generationId])
+  @@index([repositoryId, createdAt])
+  @@map("investigations")
+}
+
+/// Ordered user-submitted symptom description belonging to an Investigation.
+model InvestigationSymptom {
+  id              String        @id @default(uuid())
+  investigationId String        @map("investigation_id")
+  investigation   Investigation @relation(fields: [investigationId], references: [id], onDelete: Cascade)
+  ordinal         Int
+  description     String
+  createdAt       DateTime      @default(now()) @map("created_at")
+
+  @@unique([investigationId, ordinal])
+  @@map("investigation_symptoms")
 }

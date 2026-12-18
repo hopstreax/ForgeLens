@@ -10,6 +10,7 @@ import type { Logger } from '@forgelens/logger';
 import { AppError } from './errors.js';
 import { registerGraphRoutes } from './modules/graph/graph.routes.js';
 import { registerIngestionRoutes } from './modules/ingestions/ingestion.routes.js';
+import { registerInvestigationRoutes } from './modules/investigations/investigation.routes.js';
 import { registerRepositoryRoutes } from './modules/repositories/repository.routes.js';
 
 export { AppError };
@@ -105,6 +106,7 @@ export function buildApp(options: BuildAppOptions) {
       registerRepositoryRoutes(v1, options.prisma);
       registerIngestionRoutes(v1, options.prisma, options.logger);
       registerGraphRoutes(v1, options.prisma);
+      registerInvestigationRoutes(v1, options.prisma, options.logger);
     },
     { prefix: '/api/v1' },
   );

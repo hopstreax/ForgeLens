@@ -63,6 +63,12 @@ export interface OutboxStore {
   }): Promise<boolean>;
 }
 
+export const SUPPORTED_OUTBOX_EVENT_TYPES = [
+  OUTBOX_EVENT_INGESTION_REQUESTED,
+  OUTBOX_EVENT_INVENTORY_REQUESTED,
+  OUTBOX_EVENT_INDEXING_REQUESTED,
+] as const;
+
 export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
   return {
     async claimPending({ dispatcherId, batchSize, leaseSeconds }) {
@@ -88,6 +94,11 @@ export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
                 OR (lease_expires_at IS NULL AND claimed_at < NOW() - (${leaseSeconds} * INTERVAL '1 second'))
               )
             )
+          )
+          AND event_type IN (
+            ${OUTBOX_EVENT_INGESTION_REQUESTED},
+            ${OUTBOX_EVENT_INVENTORY_REQUESTED},
+            ${OUTBOX_EVENT_INDEXING_REQUESTED}
           )
           AND available_at <= NOW()
           ORDER BY created_at ASC

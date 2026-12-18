@@ -9,6 +9,8 @@ import {
   computeCanonicalSymbolEdgeId,
   computeCanonicalSymbolId,
   OUTBOX_EVENT_INDEXING_REQUESTED,
+  OUTBOX_EVENT_INGESTION_REQUESTED,
+  OUTBOX_EVENT_INVESTIGATION_REQUESTED,
 } from '@forgelens/contracts';
 import { createPrismaClient, type PrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
@@ -38,6 +40,7 @@ const DB_URL =
 const logger = createLogger({ service: 'worker-int-test', level: 'silent', env: 'test' });
 
 async function deleteTestRepository(prisma: PrismaClient, repoId: string): Promise<void> {
+  await prisma.investigation.deleteMany({ where: { repositoryId: repoId } });
   const indexes = await prisma.repositoryIndex.findMany({
     where: { revision: { repositoryId: repoId } },
     select: { id: true },
@@ -3149,6 +3152,151 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(backfilled).toEqual([{ current_generation: 2, gen_status: 'COMPLETED', gen_num: 2 }]);
     } finally {
       await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+    }
+  });
+
+  it('blocks markGenerationForPurge when an Investigation references the generation and aligns recovery aggregateType', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+    try {
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          generationCounter: 2,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'COMPLETED',
+          completedAt: new Date(),
+        },
+      });
+      await prisma.investigation.create({
+        data: {
+          repositoryId: repo.id,
+          revisionId: rev.id,
+          indexId: index.id,
+          generationId: gen1.id,
+          generation: 1,
+          idempotencyKey: 'cleanup-block-check',
+          requestDigest: 'a'.repeat(64),
+          bugReport: 'Pinned bug',
+        },
+      });
+
+      // Default markGenerationForPurge queries `investigations` and returns blocked_by_reference
+      expect(await markGenerationForPurge(prisma, { indexId: index.id, generation: 1 })).toBe(
+        'blocked_by_reference',
+      );
+
+      // Lease recovery uses aggregateType='RepositoryIndexGeneration' and aggregateId=createdGen.id
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'RUNNING',
+          claimToken: 'expired-claim',
+          leaseExpiresAt: new Date(Date.now() - 5_000),
+        },
+      });
+      const recovered = await recoverExpiredIndexes(prisma, logger, { batchSize: 10 });
+      const rec = recovered.find((r) => r.id === index.id && r.generation === 3);
+      expect(rec).toBeDefined();
+      const events = await prisma.outboxEvent.findMany({
+        where: {
+          aggregateType: 'RepositoryIndexGeneration',
+          aggregateId: rec!.generationId,
+          eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
+        },
+      });
+      expect(events).toHaveLength(1);
+    } finally {
+      await prisma.outboxEvent.deleteMany({
+        where: { aggregateType: 'RepositoryIndexGeneration' },
+      });
+      await deleteTestRepository(prisma, repo.id);
+    }
+  });
+
+  it('does not claim or fail investigation.requested.v1 outbox events while dispatching supported events without starvation', async () => {
+    if (!dbAvailable) return;
+    const unsupportedId = randomUUID();
+    const supportedId = randomUUID();
+    const initialAvailableAt = new Date(Date.now() - 10_000);
+
+    try {
+      await prisma.outboxEvent.create({
+        data: {
+          id: unsupportedId,
+          eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
+          aggregateType: 'Investigation',
+          aggregateId: randomUUID(),
+          availableAt: initialAvailableAt,
+          payload: {
+            schemaVersion: 'v1',
+            investigationId: randomUUID(),
+            repositoryId: randomUUID(),
+            revisionId: randomUUID(),
+            indexId: randomUUID(),
+            generationId: randomUUID(),
+            generation: 1,
+          },
+          status: 'PENDING',
+        },
+      });
+      await prisma.outboxEvent.create({
+        data: {
+          id: supportedId,
+          eventType: OUTBOX_EVENT_INGESTION_REQUESTED,
+          aggregateType: 'RepositoryIngestion',
+          aggregateId: randomUUID(),
+          availableAt: new Date(Date.now() - 5_000),
+          payload: {
+            schemaVersion: 'v1',
+            ingestionId: randomUUID(),
+            repositoryId: randomUUID(),
+            requestedRef: 'main',
+            generation: 1,
+          },
+          status: 'PENDING',
+        },
+      });
+
+      const store = createPrismaOutboxStore(prisma);
+      const add = vi.fn(async () => ({ id: 'ok' }) as unknown as Job);
+      const res = await dispatchOutboxBatch(store, { ingestion: { add } }, logger, {
+        batchSize: 1,
+      });
+
+      expect(res.claimed).toBe(1);
+      expect(res.published).toBe(1);
+      expect(res.failed).toBe(0);
+      expect(add).toHaveBeenCalledTimes(1);
+
+      const unsupportedRow = await prisma.outboxEvent.findUniqueOrThrow({
+        where: { id: unsupportedId },
+      });
+      expect(unsupportedRow.status).toBe('PENDING');
+      expect(unsupportedRow.attemptCount).toBe(0);
+      expect(unsupportedRow.lastError).toBeNull();
+      expect(unsupportedRow.availableAt.getTime()).toBe(initialAvailableAt.getTime());
+
+      const supportedRow = await prisma.outboxEvent.findUniqueOrThrow({
+        where: { id: supportedId },
+      });
+      expect(supportedRow.status).toBe('PUBLISHED');
+    } finally {
+      await prisma.outboxEvent.deleteMany({
+        where: { id: { in: [unsupportedId, supportedId] } },
+      });
     }
   });
 });

@@ -106,15 +106,21 @@ export async function markGenerationForPurge(
 
     // Separate subsequent SQL statement under READ COMMITTED to observe any newly committed
     // investigation references that were waiting/committed prior to our generation lock.
-    if (input.hasDownstreamReferences) {
-      const referenced = await input.hasDownstreamReferences(
-        tx as unknown as PrismaClient,
-        input.indexId,
-        input.generation,
-      );
-      if (referenced) {
-        return 'blocked_by_reference';
-      }
+    const referenced = input.hasDownstreamReferences
+      ? await input.hasDownstreamReferences(
+          tx as unknown as PrismaClient,
+          input.indexId,
+          input.generation,
+        )
+      : await tx.$queryRaw<Array<{ referenced: boolean }>>`
+            SELECT EXISTS (
+              SELECT 1
+              FROM investigations
+              WHERE generation_id = ${gen.id}
+            ) AS referenced
+          `.then((rows) => rows[0]?.referenced === true);
+    if (referenced) {
+      return 'blocked_by_reference';
     }
 
     if (agg.currentGeneration === input.generation) {

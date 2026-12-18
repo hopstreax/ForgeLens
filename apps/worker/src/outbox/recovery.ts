@@ -336,8 +336,8 @@ export async function recoverExpiredIndexes(
         data: {
           id: evtId,
           eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
-          aggregateType: 'RepositoryIndex',
-          aggregateId: agg.indexId,
+          aggregateType: 'RepositoryIndexGeneration',
+          aggregateId: createdGen.id,
           payload,
           status: 'PENDING',
         },
