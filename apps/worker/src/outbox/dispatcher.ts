@@ -54,8 +54,13 @@ export interface OutboxStore {
     availableAt: Date;
     lastError: string;
   }): Promise<boolean>;
-  /** Optional check to prevent stale indexing outbox events from enqueuing old generations. */
-  isIndexingGenerationCurrent?(indexId: string, generation: number): Promise<boolean>;
+  /** Optional check to prevent stale indexing outbox events from enqueuing superseded/non-authorized generations. */
+  isIndexingGenerationCurrent?(input: {
+    generationId: string;
+    indexId: string;
+    generation: number;
+    outboxEventId: string;
+  }): Promise<boolean>;
 }
 
 export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
@@ -150,16 +155,26 @@ export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
       return updated.count === 1;
     },
 
-    async isIndexingGenerationCurrent(indexId, generation) {
-      const row = await prisma.repositoryIndex.findUnique({
-        where: { id: indexId },
-        select: { generation: true, status: true },
+    async isIndexingGenerationCurrent(input) {
+      const row = await prisma.repositoryIndexGeneration.findUnique({
+        where: { id: input.generationId },
+        select: {
+          indexId: true,
+          generation: true,
+          status: true,
+          retentionStatus: true,
+          queuedOutboxEventId: true,
+        },
       });
       if (!row) {
         return false;
       }
       return (
-        row.generation === generation && row.status !== 'COMPLETED' && row.status !== 'CANCELLED'
+        row.indexId === input.indexId &&
+        row.generation === input.generation &&
+        row.status === 'QUEUED' &&
+        row.retentionStatus === 'RETAINED' &&
+        row.queuedOutboxEventId === input.outboxEventId
       );
     },
   };
@@ -173,8 +188,8 @@ export function buildInventoryJobId(inventoryId: string, generation: number): st
   return `inventory-${inventoryId}-gen-${generation}`;
 }
 
-export function buildIndexingJobId(indexId: string, generation: number): string {
-  return `index-${indexId}-gen-${generation}`;
+export function buildIndexingJobId(generationId: string, outboxEventId: string): string {
+  return `index-${generationId}-evt-${outboxEventId}`;
 }
 
 export type OutboxQueues =
@@ -245,10 +260,12 @@ export async function dispatchOutboxBatch(
       } else if (event.eventType === OUTBOX_EVENT_INDEXING_REQUESTED) {
         const parsed = OutboxIndexingRequestedPayloadSchema.parse(event.payload);
         if (store.isIndexingGenerationCurrent) {
-          const isCurrent = await store.isIndexingGenerationCurrent(
-            parsed.indexId,
-            parsed.generation,
-          );
+          const isCurrent = await store.isIndexingGenerationCurrent({
+            generationId: parsed.generationId,
+            indexId: parsed.indexId,
+            generation: parsed.generation,
+            outboxEventId: event.id,
+          });
           if (!isCurrent) {
             const finalized = await store.markPublished({
               id: event.id,
@@ -259,6 +276,7 @@ export async function dispatchOutboxBatch(
               {
                 eventId: event.id,
                 indexId: parsed.indexId,
+                generationId: parsed.generationId,
                 generation: parsed.generation,
                 finalized,
               },
@@ -271,12 +289,11 @@ export async function dispatchOutboxBatch(
           ...parsed,
           outboxEventId: event.id,
         });
-        jobId = buildIndexingJobId(parsed.indexId, parsed.generation);
+        jobId = buildIndexingJobId(parsed.generationId, event.id);
 
         await indexingQueue.add(OUTBOX_EVENT_INDEXING_REQUESTED, jobPayload, {
           jobId,
-          attempts: 3,
-          backoff: { type: 'exponential', delay: 1000 },
+          attempts: 1,
           removeOnComplete: { count: 100 },
           removeOnFail: { count: 100 },
         });

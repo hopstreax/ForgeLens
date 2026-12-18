@@ -29,6 +29,7 @@ const REV_ID = '11111111-1111-4111-8111-111111111111';
 const REPO_ID = '22222222-2222-4222-8222-222222222222';
 const INV_ID = '33333333-3333-4333-8333-333333333333';
 const INDEX_ID = '44444444-4444-4444-8444-444444444444';
+const GEN_ID = '66666666-6666-4666-8666-666666666666';
 const EVENT_ID = '55555555-5555-4555-8555-555555555555';
 const COMMIT_SHA = 'a'.repeat(40);
 const VERSION_HASH = 'b'.repeat(64);
@@ -49,12 +50,13 @@ const VERSION_INFO: AnalyzerVersionInfo = {
   effectiveVersionHash: VERSION_HASH,
 };
 
-function makeJob(overrides: Record<string, unknown> = {}, attempts = 3, attemptsMade = 0): Job {
+function makeJob(overrides: Record<string, unknown> = {}, attempts = 1, attemptsMade = 0): Job {
   return {
-    id: buildIndexingJobId(INDEX_ID, 1),
+    id: buildIndexingJobId(GEN_ID, EVENT_ID),
     data: {
       schemaVersion: 'v1',
       indexId: INDEX_ID,
+      generationId: GEN_ID,
       inventoryId: INV_ID,
       revisionId: REV_ID,
       repositoryId: REPO_ID,
@@ -109,6 +111,8 @@ interface FakeIndexRow {
   semanticFailureReason?: string | null;
   errorCode?: string | null;
   errorMessage?: string | null;
+  retentionStatus?: string;
+  queuedOutboxEventId?: string | null;
 }
 
 interface FakeBatchRow {
@@ -145,7 +149,25 @@ interface FakeDbState {
 
 function makeFakePrisma(state: FakeDbState): PrismaClient {
   const tx = {
+    $queryRaw: vi.fn(async () => []),
     repositoryIndex: {
+      updateMany: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: Record<string, unknown>;
+          data: Record<string, unknown>;
+        }) => {
+          if (where['id'] === state.indexRow.id) {
+            Object.assign(state.indexRow, data);
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      ),
+    },
+    repositoryIndexGeneration: {
       updateMany: vi.fn(
         async ({
           where,
@@ -153,24 +175,45 @@ function makeFakePrisma(state: FakeDbState): PrismaClient {
         }: {
           where: {
             id?: string;
+            indexId?: string;
             status?: string;
             generation?: number;
+            retentionStatus?: string;
+            queuedOutboxEventId?: string | null;
             claimToken?: string | null;
           };
-          data: Partial<FakeIndexRow>;
+          data: Partial<FakeIndexRow> & { attemptCount?: { increment: number } | number };
         }) => {
+          const genId = state.indexRow.id === INDEX_ID ? GEN_ID : state.indexRow.id;
+          const retention = state.indexRow.retentionStatus ?? 'RETAINED';
+          const queuedEvt =
+            state.indexRow.queuedOutboxEventId !== undefined
+              ? state.indexRow.queuedOutboxEventId
+              : EVENT_ID;
           if (
-            where.id === state.indexRow.id &&
+            (where.id === undefined || where.id === genId || where.id === state.indexRow.id) &&
+            (where.indexId === undefined || where.indexId === state.indexRow.id) &&
             (where.status === undefined || where.status === state.indexRow.status) &&
             (where.generation === undefined || where.generation === state.indexRow.generation) &&
+            (where.retentionStatus === undefined || where.retentionStatus === retention) &&
+            (where.queuedOutboxEventId === undefined || where.queuedOutboxEventId === queuedEvt) &&
             (where.claimToken === undefined || where.claimToken === state.indexRow.claimToken)
           ) {
-            Object.assign(state.indexRow, data);
+            const { attemptCount, ...rest } = data;
+            Object.assign(state.indexRow, rest);
+            if (attemptCount && typeof attemptCount === 'object' && 'increment' in attemptCount) {
+              state.indexRow.attemptCount += (attemptCount as { increment: number }).increment;
+            } else if (typeof attemptCount === 'number') {
+              state.indexRow.attemptCount = attemptCount;
+            }
             return { count: 1 };
           }
           return { count: 0 };
         },
       ),
+    },
+    outboxEvent: {
+      create: vi.fn(async ({ data }: { data: unknown }) => data),
     },
     repositoryIndexBatch: {
       findUnique: vi.fn(
@@ -333,8 +376,28 @@ function makeFakePrisma(state: FakeDbState): PrismaClient {
 
   return {
     repositoryIndex: {
-      findUnique: vi.fn(async () => ({ ...state.indexRow })),
+      findUnique: vi.fn(async () => ({
+        id: state.indexRow.id,
+        revisionId: state.indexRow.revisionId,
+        analyzerVersion: state.indexRow.analyzerVersion,
+        generationCounter: state.indexRow.generation,
+        currentGenerationIndexId: state.indexRow.status === 'COMPLETED' ? state.indexRow.id : null,
+        currentGeneration: state.indexRow.status === 'COMPLETED' ? state.indexRow.generation : null,
+      })),
       updateMany: tx.repositoryIndex.updateMany,
+    },
+    repositoryIndexGeneration: {
+      findUnique: vi.fn(async () => ({
+        ...state.indexRow,
+        id: GEN_ID,
+        indexId: state.indexRow.id,
+        retentionStatus: state.indexRow.retentionStatus ?? 'RETAINED',
+        queuedOutboxEventId:
+          state.indexRow.queuedOutboxEventId !== undefined
+            ? state.indexRow.queuedOutboxEventId
+            : EVENT_ID,
+      })),
+      updateMany: tx.repositoryIndexGeneration.updateMany,
     },
     repositoryInventory: {
       findUnique: vi.fn(async () => ({ id: INV_ID, status: 'COMPLETED', generation: 1 })),
@@ -504,11 +567,12 @@ describe('outbox indexing dispatch', () => {
         {
           id: EVENT_ID,
           eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
-          aggregateType: 'RepositoryIndex',
-          aggregateId: INDEX_ID,
+          aggregateType: 'RepositoryIndexGeneration',
+          aggregateId: GEN_ID,
           payload: {
             schemaVersion: 'v1',
             indexId: INDEX_ID,
+            generationId: GEN_ID,
             inventoryId: INV_ID,
             revisionId: REV_ID,
             repositoryId: REPO_ID,
@@ -529,8 +593,11 @@ describe('outbox indexing dispatch', () => {
     expect(res.published).toBe(1);
     expect(add).toHaveBeenCalledWith(
       OUTBOX_EVENT_INDEXING_REQUESTED,
-      expect.objectContaining({ indexId: INDEX_ID, generation: 2 }),
-      expect.objectContaining({ jobId: `index-${INDEX_ID}-gen-2` }),
+      expect.objectContaining({ indexId: INDEX_ID, generationId: GEN_ID, generation: 2 }),
+      expect.objectContaining({
+        jobId: `index-${GEN_ID}-evt-${EVENT_ID}`,
+        attempts: 1,
+      }),
     );
 
     // Stale generation is fenced without calling queue.add
@@ -761,13 +828,16 @@ describe('processRepositoryIndexing reliability', () => {
     expect(okRes.status).toBe('completed');
     expect(calls).toBe(2);
 
-    // Retryable error exceeding local retries on attempt 1/3 returns RUNNING -> QUEUED for BullMQ retry
+    // Retryable error exceeding local retries on attempt 1/3 transitions RUNNING -> QUEUED with new outbox event
     const retryState = baseState([
       { path: 'a.ts', objectSha: SHA_1, language: 'typescript', sizeBytes: 5 },
     ]);
-    await expect(
-      processRepositoryIndexing(makeJob({}, 3, 0), makeFakePrisma(retryState), logger, {
-        config: { snapshotStorageDir: './tmp', maxLocalRetries: 0 },
+    const retryOutcome = await processRepositoryIndexing(
+      makeJob(),
+      makeFakePrisma(retryState),
+      logger,
+      {
+        config: { snapshotStorageDir: './tmp', maxLocalRetries: 0, maxExecutionAttempts: 3 },
         deps: {
           analyzerClient: {
             getVersion: vi.fn(async () => VERSION_INFO),
@@ -780,10 +850,13 @@ describe('processRepositoryIndexing reliability', () => {
           },
           readBlobs: async () => [{ objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' }],
         },
-      }),
-    ).rejects.toThrow(AnalyzerClientError);
+      },
+    );
+    expect(retryOutcome.status).toBe('requeued');
     expect(retryState.indexRow.status).toBe('QUEUED');
     expect(retryState.indexRow.generation).toBe(1);
+    expect(retryState.indexRow.queuedOutboxEventId).toBeTruthy();
+    expect(retryState.indexRow.queuedOutboxEventId).not.toBe(EVENT_ID);
 
     // Explicit cancellation transitions to CANCELLED and throws UnrecoverableError
     const cancelState = baseState([
@@ -885,6 +958,7 @@ describe('processRepositoryIndexing reliability', () => {
     // Replay with the same persisted split plan skips analyzer calls for both leaf nodes
     state.indexRow.status = 'QUEUED';
     state.indexRow.claimToken = null;
+    state.indexRow.queuedOutboxEventId = EVENT_ID;
     analyzeSymbols.mockClear();
     const second = await processRepositoryIndexing(makeJob(), prisma, logger, {
       config: { snapshotStorageDir: './tmp', batchMaxFiles: 50 },
@@ -909,8 +983,11 @@ describe('processRepositoryIndexing reliability', () => {
     const shutdownController = new AbortController();
     shutdownController.abort();
 
-    await expect(
-      processRepositoryIndexing(makeJob({}, 3, 0), makeFakePrisma(shutdownState), logger, {
+    const shutdownOutcome = await processRepositoryIndexing(
+      makeJob(),
+      makeFakePrisma(shutdownState),
+      logger,
+      {
         shutdownSignal: shutdownController.signal,
         config: { snapshotStorageDir: './tmp' },
         deps: {
@@ -920,8 +997,9 @@ describe('processRepositoryIndexing reliability', () => {
           },
           readBlobs: async () => [{ objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' }],
         },
-      }),
-    ).rejects.toMatchObject({ code: 'INDEX_WORKER_SHUTDOWN', retryable: true });
+      },
+    );
+    expect(shutdownOutcome).toMatchObject({ status: 'requeued', reason: 'shutdown' });
     expect(shutdownState.indexRow.status).toBe('QUEUED');
     expect(shutdownState.indexRow.generation).toBe(1);
     expect(shutdownState.indexRow.claimToken).toBeNull();
@@ -936,30 +1014,17 @@ describe('processRepositoryIndexing reliability', () => {
     (crashPrisma as unknown as { $transaction: typeof origTx }).$transaction = vi.fn(async (cb) => {
       txCalls += 1;
       if (txCalls === 1) {
-        throw new Error('simulated crash before persistence');
+        throw new GitExecutionError(
+          'GIT_EXEC_FAILED',
+          'simulated transient crash before persistence',
+          true,
+        );
       }
       return origTx(cb);
     });
 
-    await expect(
-      processRepositoryIndexing(makeJob({}, 3, 0), crashPrisma, logger, {
-        config: { snapshotStorageDir: './tmp' },
-        deps: {
-          analyzerClient: {
-            getVersion: vi.fn(async () => VERSION_INFO),
-            analyzeSymbols: vi.fn(async (req) => makeResponse(req)),
-          },
-          readBlobs: async () => [{ objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' }],
-        },
-      }),
-    ).rejects.toThrow(/simulated crash/i);
-    expect(crashState.batches).toHaveLength(0);
-
-    // Retry re-runs cleanly because no partial batch was committed
-    crashState.indexRow.status = 'QUEUED';
-    crashState.indexRow.claimToken = null;
-    const recovered = await processRepositoryIndexing(makeJob({}, 3, 1), crashPrisma, logger, {
-      config: { snapshotStorageDir: './tmp' },
+    const crashedOut = await processRepositoryIndexing(makeJob(), crashPrisma, logger, {
+      config: { snapshotStorageDir: './tmp', maxExecutionAttempts: 3 },
       deps: {
         analyzerClient: {
           getVersion: vi.fn(async () => VERSION_INFO),
@@ -968,6 +1033,25 @@ describe('processRepositoryIndexing reliability', () => {
         readBlobs: async () => [{ objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' }],
       },
     });
+    expect(crashedOut.status).toBe('requeued');
+    expect(crashState.batches).toHaveLength(0);
+
+    // Retry re-runs cleanly using the newly authorized outbox event
+    const recovered = await processRepositoryIndexing(
+      makeJob({ outboxEventId: crashState.indexRow.queuedOutboxEventId }),
+      crashPrisma,
+      logger,
+      {
+        config: { snapshotStorageDir: './tmp', maxExecutionAttempts: 3 },
+        deps: {
+          analyzerClient: {
+            getVersion: vi.fn(async () => VERSION_INFO),
+            analyzeSymbols: vi.fn(async (req) => makeResponse(req)),
+          },
+          readBlobs: async () => [{ objectSha: SHA_1, sizeBytes: 5, content: 'x=1;\n' }],
+        },
+      },
+    );
     expect(recovered.status).toBe('completed');
     expect(crashState.batches).toHaveLength(1);
   });

@@ -88,36 +88,77 @@ async function resolveCompletedIndexContext(
       `No index found for revision ${input.revisionId} and analyzerVersion ${input.analyzerVersion}`,
     );
   }
-  if (index.status !== 'COMPLETED') {
+
+  let completedGeneration =
+    index.currentGeneration !== null
+      ? await prisma.repositoryIndexGeneration.findUnique({
+          where: {
+            indexId_generation: {
+              indexId: index.id,
+              generation: index.currentGeneration,
+            },
+          },
+        })
+      : null;
+
+  if (
+    !completedGeneration ||
+    completedGeneration.status !== 'COMPLETED' ||
+    completedGeneration.retentionStatus !== 'RETAINED'
+  ) {
+    completedGeneration = await prisma.repositoryIndexGeneration.findFirst({
+      where: {
+        indexId: index.id,
+        status: 'COMPLETED',
+        retentionStatus: 'RETAINED',
+      },
+      orderBy: { generation: 'desc' },
+    });
+  }
+
+  if (!completedGeneration) {
+    const latestGeneration = await prisma.repositoryIndexGeneration.findFirst({
+      where: { indexId: index.id },
+      orderBy: { generation: 'desc' },
+    });
+    if (!latestGeneration) {
+      throw new AppError(
+        404,
+        'INDEX_NOT_FOUND',
+        `No index generation found for revision ${input.revisionId} and analyzerVersion ${input.analyzerVersion}`,
+      );
+    }
     throw new AppError(
       409,
       'INDEX_NOT_COMPLETED',
-      `Index ${index.id} for revision ${input.revisionId} is in status ${index.status}, not COMPLETED`,
+      `Index ${index.id} for revision ${input.revisionId} is in status ${latestGeneration.status}, not COMPLETED`,
     );
   }
 
   return {
     indexId: index.id,
-    generation: index.generation,
+    generation: completedGeneration.generation,
     summary: {
       indexId: index.id,
       revisionId: index.revisionId,
       repositoryId: revision.repositoryId,
-      generation: index.generation,
+      generation: completedGeneration.generation,
       analyzerVersion: index.analyzerVersion,
-      effectiveVersionHash: index.effectiveVersionHash,
-      structuralVersionHash: index.structuralVersionHash,
-      semanticVersionHash: index.semanticVersionHash,
-      semanticStatus: index.semanticStatus,
-      semanticFailureReason: index.semanticFailureReason,
-      eligibleFileCount: index.eligibleFileCount,
-      indexedFileCount: index.indexedFileCount,
-      symbolCount: index.symbolCount,
-      edgeCount: index.edgeCount,
-      symbolEdgeCount: index.symbolEdgeCount,
-      semanticProjectCount: index.semanticProjectCount,
-      semanticFailedProjectCount: index.semanticFailedProjectCount,
-      completedAt: index.completedAt ? index.completedAt.toISOString() : null,
+      effectiveVersionHash: completedGeneration.effectiveVersionHash,
+      structuralVersionHash: completedGeneration.structuralVersionHash,
+      semanticVersionHash: completedGeneration.semanticVersionHash,
+      semanticStatus: completedGeneration.semanticStatus,
+      semanticFailureReason: completedGeneration.semanticFailureReason,
+      eligibleFileCount: completedGeneration.eligibleFileCount,
+      indexedFileCount: completedGeneration.indexedFileCount,
+      symbolCount: completedGeneration.symbolCount,
+      edgeCount: completedGeneration.edgeCount,
+      symbolEdgeCount: completedGeneration.symbolEdgeCount,
+      semanticProjectCount: completedGeneration.semanticProjectCount,
+      semanticFailedProjectCount: completedGeneration.semanticFailedProjectCount,
+      completedAt: completedGeneration.completedAt
+        ? completedGeneration.completedAt.toISOString()
+        : null,
     },
   };
 }

@@ -500,26 +500,43 @@ export async function processRepositoryInventory(
           },
         });
 
-        // Atomically create or reuse RepositoryIndex + OutboxEvent when auto-indexing is enabled.
-        // If a COMPLETED index already exists, reuse it conservatively (even if analyzer is offline).
-        // If none exists, enqueue durably via outbox without requiring analyzer availability here.
+        // Atomically create or reuse RepositoryIndex + RepositoryIndexGeneration + OutboxEvent.
+        // If a COMPLETED generation already exists, reuse it conservatively (even if analyzer is offline).
         const enableAutoIndexing = config.enableAutoIndexing ?? true;
         const analyzerVersion = config.analyzerVersion ?? DEFAULT_ANALYZER_VERSION;
-        if (enableAutoIndexing && tx.repositoryIndex && tx.outboxEvent) {
+        if (
+          enableAutoIndexing &&
+          tx.repositoryIndex &&
+          tx.repositoryIndexGeneration &&
+          tx.outboxEvent
+        ) {
           const indexIdempotencyKey = `${payload.revisionId}:${analyzerVersion}`;
           const existingIndex = await tx.repositoryIndex.findUnique({
             where: { idempotencyKey: indexIdempotencyKey },
           });
 
           if (!existingIndex) {
+            const evtId = randomUUID();
             const createdIndex = await tx.repositoryIndex.create({
               data: {
                 revisionId: payload.revisionId,
-                inventoryId: payload.inventoryId,
                 analyzerVersion,
                 idempotencyKey: indexIdempotencyKey,
-                status: 'QUEUED',
+                generationCounter: 1,
+                currentGenerationIndexId: null,
+                currentGeneration: null,
+              },
+            });
+
+            const createdGeneration = await tx.repositoryIndexGeneration.create({
+              data: {
+                indexId: createdIndex.id,
                 generation: 1,
+                inventoryId: payload.inventoryId,
+                revisionId: payload.revisionId,
+                status: 'QUEUED',
+                retentionStatus: 'RETAINED',
+                queuedOutboxEventId: evtId,
                 eligibleFileCount: eligibleCount,
               },
             });
@@ -527,65 +544,90 @@ export async function processRepositoryInventory(
             const indexPayload = OutboxIndexingRequestedPayloadSchema.parse({
               schemaVersion: INDEXING_CONTRACT_VERSION,
               indexId: createdIndex.id,
+              generationId: createdGeneration.id,
               inventoryId: payload.inventoryId,
               revisionId: payload.revisionId,
               repositoryId: payload.repositoryId,
               commitSha: payload.commitSha,
               analyzerVersion,
-              generation: createdIndex.generation,
+              generation: 1,
             });
 
             await tx.outboxEvent.create({
               data: {
+                id: evtId,
                 eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
-                aggregateType: 'RepositoryIndex',
-                aggregateId: createdIndex.id,
+                aggregateType: 'RepositoryIndexGeneration',
+                aggregateId: createdGeneration.id,
                 payload: indexPayload,
                 status: 'PENDING',
               },
             });
-          } else if (existingIndex.status === 'FAILED') {
-            const nextGen = existingIndex.generation + 1;
-            const retried = await tx.repositoryIndex.updateMany({
+          } else if (existingIndex.currentGeneration === null) {
+            const activeGen = await tx.repositoryIndexGeneration.findFirst({
               where: {
-                id: existingIndex.id,
-                status: 'FAILED',
-                generation: existingIndex.generation,
+                indexId: existingIndex.id,
+                status: { in: ['PENDING', 'QUEUED', 'RUNNING'] },
               },
-              data: {
-                inventoryId: payload.inventoryId,
-                status: 'QUEUED',
-                generation: nextGen,
-                claimToken: null,
-                leaseExpiresAt: null,
-                effectiveVersionHash: null,
-                eligibleFileCount: eligibleCount,
-                errorCode: null,
-                errorMessage: null,
-              },
+              select: { id: true },
+            });
+            const latestGen = await tx.repositoryIndexGeneration.findFirst({
+              where: { indexId: existingIndex.id },
+              orderBy: { generation: 'desc' },
+              select: { generation: true, status: true },
             });
 
-            if (retried.count === 1) {
-              const indexPayload = OutboxIndexingRequestedPayloadSchema.parse({
-                schemaVersion: INDEXING_CONTRACT_VERSION,
-                indexId: existingIndex.id,
-                inventoryId: payload.inventoryId,
-                revisionId: payload.revisionId,
-                repositoryId: payload.repositoryId,
-                commitSha: payload.commitSha,
-                analyzerVersion,
-                generation: nextGen,
-              });
-
-              await tx.outboxEvent.create({
+            if (!activeGen && latestGen?.status === 'FAILED') {
+              const nextGen = existingIndex.generationCounter + 1;
+              const allocated = await tx.repositoryIndex.updateMany({
+                where: {
+                  id: existingIndex.id,
+                  generationCounter: existingIndex.generationCounter,
+                },
                 data: {
-                  eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
-                  aggregateType: 'RepositoryIndex',
-                  aggregateId: existingIndex.id,
-                  payload: indexPayload,
-                  status: 'PENDING',
+                  generationCounter: nextGen,
                 },
               });
+
+              if (allocated.count === 1) {
+                const evtId = randomUUID();
+                const createdGeneration = await tx.repositoryIndexGeneration.create({
+                  data: {
+                    indexId: existingIndex.id,
+                    generation: nextGen,
+                    inventoryId: payload.inventoryId,
+                    revisionId: payload.revisionId,
+                    status: 'QUEUED',
+                    retentionStatus: 'RETAINED',
+                    queuedOutboxEventId: evtId,
+                    supersededFromGeneration: latestGen.generation,
+                    eligibleFileCount: eligibleCount,
+                  },
+                });
+
+                const indexPayload = OutboxIndexingRequestedPayloadSchema.parse({
+                  schemaVersion: INDEXING_CONTRACT_VERSION,
+                  indexId: existingIndex.id,
+                  generationId: createdGeneration.id,
+                  inventoryId: payload.inventoryId,
+                  revisionId: payload.revisionId,
+                  repositoryId: payload.repositoryId,
+                  commitSha: payload.commitSha,
+                  analyzerVersion,
+                  generation: nextGen,
+                });
+
+                await tx.outboxEvent.create({
+                  data: {
+                    id: evtId,
+                    eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
+                    aggregateType: 'RepositoryIndexGeneration',
+                    aggregateId: createdGeneration.id,
+                    payload: indexPayload,
+                    status: 'PENDING',
+                  },
+                });
+              }
             }
           }
         }

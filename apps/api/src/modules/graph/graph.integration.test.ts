@@ -10,6 +10,27 @@ const DB_URL =
   'postgresql://forgelens:forgelens_local_dev@127.0.0.1:5432/forgelens?schema=public';
 
 const logger = createLogger({ service: 'api-graph-int-test', level: 'silent', env: 'test' });
+
+async function deleteTestRepositories(
+  prisma: PrismaClient,
+  repoIds: readonly string[],
+): Promise<void> {
+  const indexes = await prisma.repositoryIndex.findMany({
+    where: { revision: { repositoryId: { in: [...repoIds] } } },
+    select: { id: true },
+  });
+  const indexIds = indexes.map((i) => i.id);
+  if (indexIds.length > 0) {
+    await prisma.repositoryIndexDiagnostic.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositorySymbolEdge.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositorySemanticProject.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositoryModuleEdge.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositoryIndexFileOutcome.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositorySymbol.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositoryIndexBatch.deleteMany({ where: { indexId: { in: indexIds } } });
+  }
+  await prisma.repository.deleteMany({ where: { id: { in: [...repoIds] } } });
+}
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
 const HASH_C = 'c'.repeat(64);
@@ -71,11 +92,28 @@ async function seedRichGraphFixture() {
   const indexA = await prisma.repositoryIndex.create({
     data: {
       revisionId: revA.id,
-      inventoryId: invA.id,
       analyzerVersion: '0.1.0',
       idempotencyKey: `${revA.id}:0.1.0`,
-      status: 'COMPLETED',
+      generationCounter: 2,
+    },
+  });
+  await prisma.repositoryIndexGeneration.create({
+    data: {
+      indexId: indexA.id,
+      generation: 1,
+      inventoryId: invA.id,
+      revisionId: revA.id,
+      status: 'FAILED',
+      completedAt: new Date(),
+    },
+  });
+  await prisma.repositoryIndexGeneration.create({
+    data: {
+      indexId: indexA.id,
       generation: 2,
+      inventoryId: invA.id,
+      revisionId: revA.id,
+      status: 'COMPLETED',
       effectiveVersionHash: HASH_A,
       structuralVersionHash: HASH_B,
       semanticVersionHash: HASH_C,
@@ -88,6 +126,13 @@ async function seedRichGraphFixture() {
       semanticProjectCount: 1,
       semanticFailedProjectCount: 0,
       completedAt: new Date(),
+    },
+  });
+  await prisma.repositoryIndex.update({
+    where: { id: indexA.id },
+    data: {
+      currentGenerationIndexId: indexA.id,
+      currentGeneration: 2,
     },
   });
 
@@ -703,7 +748,7 @@ describe('graph API PostgreSQL integration', () => {
       expect(crossRepo.json().error.code).toBe('REVISION_NOT_FOUND');
     } finally {
       await app.close();
-      await prisma.repository.deleteMany({ where: { id: { in: [fx.repoA.id, fx.repoB.id] } } });
+      await deleteTestRepositories(prisma, [fx.repoA.id, fx.repoB.id]);
     }
   });
 
@@ -798,7 +843,7 @@ describe('graph API PostgreSQL integration', () => {
       expect(extRes.json().items[0].externalPackage).toBe('node:path');
     } finally {
       await app.close();
-      await prisma.repository.deleteMany({ where: { id: { in: [fx.repoA.id, fx.repoB.id] } } });
+      await deleteTestRepositories(prisma, [fx.repoA.id, fx.repoB.id]);
     }
   });
 
@@ -833,14 +878,28 @@ describe('graph API PostgreSQL integration', () => {
     const idxSkipped = await prisma.repositoryIndex.create({
       data: {
         revisionId: revSkipped.id,
-        inventoryId: invSkipped.id,
         analyzerVersion: '0.1.0',
         idempotencyKey: `${revSkipped.id}:0.1.0`,
-        status: 'COMPLETED',
+        generationCounter: 1,
+      },
+    });
+    await prisma.repositoryIndexGeneration.create({
+      data: {
+        indexId: idxSkipped.id,
         generation: 1,
+        inventoryId: invSkipped.id,
+        revisionId: revSkipped.id,
+        status: 'COMPLETED',
         semanticStatus: 'SKIPPED',
         edgeCount: 1,
         completedAt: new Date(),
+      },
+    });
+    await prisma.repositoryIndex.update({
+      where: { id: idxSkipped.id },
+      data: {
+        currentGenerationIndexId: idxSkipped.id,
+        currentGeneration: 1,
       },
     });
     await prisma.repositoryModuleEdge.create({
@@ -879,14 +938,22 @@ describe('graph API PostgreSQL integration', () => {
         generation: 1,
       },
     });
-    await prisma.repositoryIndex.create({
+    const idxFailed = await prisma.repositoryIndex.create({
       data: {
         revisionId: revFailed.id,
-        inventoryId: invFailed.id,
         analyzerVersion: '0.1.0',
         idempotencyKey: `${revFailed.id}:0.1.0`,
-        status: 'FAILED',
+        generationCounter: 1,
+      },
+    });
+    await prisma.repositoryIndexGeneration.create({
+      data: {
+        indexId: idxFailed.id,
         generation: 1,
+        inventoryId: invFailed.id,
+        revisionId: revFailed.id,
+        status: 'FAILED',
+        completedAt: new Date(),
       },
     });
 
@@ -917,7 +984,7 @@ describe('graph API PostgreSQL integration', () => {
       expect(failedIdx.json().error.code).toBe('INDEX_NOT_COMPLETED');
     } finally {
       await app.close();
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepositories(prisma, [repo.id]);
     }
   });
 
@@ -1098,7 +1165,60 @@ describe('graph API PostgreSQL integration', () => {
       expect(calleeEdge.sourceSymbol).toEqual(relEdge.sourceSymbol);
     } finally {
       await app.close();
-      await prisma.repository.deleteMany({ where: { id: { in: [fx.repoA.id, fx.repoB.id] } } });
+      await deleteTestRepositories(prisma, [fx.repoA.id, fx.repoB.id]);
+    }
+  });
+
+  it('serves older COMPLETED currentGeneration while a newer generation is RUNNING', async () => {
+    if (!dbAvailable) return;
+    const fx = await seedRichGraphFixture();
+    await prisma.repositoryIndex.update({
+      where: { id: fx.indexA.id },
+      data: { generationCounter: 3 },
+    });
+    await prisma.repositoryIndexGeneration.create({
+      data: {
+        indexId: fx.indexA.id,
+        generation: 3,
+        inventoryId: fx.invA.id,
+        revisionId: fx.revA.id,
+        status: 'RUNNING',
+        claimToken: 'active-gen3',
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    await prisma.repositorySymbol.create({
+      data: {
+        indexId: fx.indexA.id,
+        generation: 3,
+        symbolId: fx.symEntry,
+        filePath: 'src/gen3.ts',
+        name: 'gen3OnlySymbol',
+        kind: 'FUNCTION',
+        overloadIndex: 0,
+        parametersJson: [],
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 10,
+        language: 'typescript',
+        syntaxSource: 'TREE_SITTER',
+      },
+    });
+
+    const app = buildApp({ logger, prisma });
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/v1/repositories/${fx.repoA.id}/revisions/${fx.revA.id}/symbols`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().index.generation).toBe(2);
+      const names = res.json().items.map((i: { name: string }) => i.name);
+      expect(names).not.toContain('gen3OnlySymbol');
+    } finally {
+      await app.close();
+      await deleteTestRepositories(prisma, [fx.repoA.id, fx.repoB.id]);
     }
   });
 });

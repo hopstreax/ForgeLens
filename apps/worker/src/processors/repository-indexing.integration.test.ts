@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { Job } from 'bullmq';
 import {
   type AnalyzeSymbolsRequest,
@@ -12,8 +14,17 @@ import { createPrismaClient, type PrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { computeBatchDigest, computeSplitBatchIndex } from '../indexing/batch-planner.js';
-import { cleanupOldGenerations, sweepStaleIndexGenerations } from '../indexing/cleanup.js';
-import { buildIndexingJobId } from '../outbox/dispatcher.js';
+import {
+  cleanupGenerationChildRows,
+  cleanupOldGenerations,
+  markGenerationForPurge,
+  sweepStaleIndexGenerations,
+} from '../indexing/cleanup.js';
+import {
+  buildIndexingJobId,
+  createPrismaOutboxStore,
+  dispatchOutboxBatch,
+} from '../outbox/dispatcher.js';
 import { recoverExpiredIndexes } from '../outbox/recovery.js';
 import { getSemanticAdapterVersionInfo } from '../semantic/subprocess-contracts.js';
 import { runSemanticSubprocess, SemanticSubprocessError } from '../semantic/subprocess-runner.js';
@@ -25,6 +36,57 @@ const DB_URL =
   process.env['DATABASE_URL'] ??
   'postgresql://forgelens:forgelens_local_dev@127.0.0.1:5432/forgelens?schema=public';
 const logger = createLogger({ service: 'worker-int-test', level: 'silent', env: 'test' });
+
+async function deleteTestRepository(prisma: PrismaClient, repoId: string): Promise<void> {
+  const indexes = await prisma.repositoryIndex.findMany({
+    where: { revision: { repositoryId: repoId } },
+    select: { id: true },
+  });
+  const indexIds = indexes.map((i) => i.id);
+  if (indexIds.length > 0) {
+    await prisma.repositoryIndexDiagnostic.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositorySymbolEdge.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositorySemanticProject.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositoryModuleEdge.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositoryIndexFileOutcome.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositorySymbol.deleteMany({ where: { indexId: { in: indexIds } } });
+    await prisma.repositoryIndexBatch.deleteMany({ where: { indexId: { in: indexIds } } });
+  }
+  await prisma.repository.delete({ where: { id: repoId } });
+}
+
+function splitPgStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = '';
+  let inDollarQuote = false;
+  let i = 0;
+  while (i < sql.length) {
+    if (sql[i] === '$' && sql[i + 1] === '$') {
+      inDollarQuote = !inDollarQuote;
+      current += '$$';
+      i += 2;
+      continue;
+    }
+    if (!inDollarQuote && sql[i] === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    if (!inDollarQuote && sql[i] === ';') {
+      const trimmed = current.trim();
+      if (trimmed.length > 0) statements.push(trimmed);
+      current = '';
+      i += 1;
+      continue;
+    }
+    current += sql[i];
+    i += 1;
+  }
+  const tail = current.trim();
+  if (tail.length > 0) statements.push(tail);
+  return statements;
+}
 const VERSION_HASH = 'a'.repeat(64);
 const COMMIT_SHA = 'b'.repeat(40);
 const BLOB_SHA = 'c'.repeat(40);
@@ -158,22 +220,26 @@ describe('repository-indexing PostgreSQL integration', () => {
         where: { idempotencyKey: `${rev.id}:0.1.0` },
       });
       expect(index).not.toBeNull();
-      expect(index!.status).toBe('QUEUED');
-      expect(index!.inventoryId).toBe(inv.id);
+      const gen1 = await prisma.repositoryIndexGeneration.findUnique({
+        where: { indexId_generation: { indexId: index!.id, generation: 1 } },
+      });
+      expect(gen1).not.toBeNull();
+      expect(gen1!.status).toBe('QUEUED');
+      expect(gen1!.inventoryId).toBe(inv.id);
 
       const events = await prisma.outboxEvent.findMany({
         where: {
-          aggregateType: 'RepositoryIndex',
-          aggregateId: index!.id,
+          aggregateType: 'RepositoryIndexGeneration',
+          aggregateId: gen1!.id,
           eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
         },
       });
       expect(events).toHaveLength(1);
     } finally {
       await prisma.outboxEvent.deleteMany({
-        where: { aggregateType: 'RepositoryIndex' },
+        where: { aggregateType: 'RepositoryIndexGeneration' },
       });
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -194,17 +260,35 @@ describe('repository-indexing PostgreSQL integration', () => {
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 2,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'FAILED',
+          eligibleFileCount: 1,
+        },
+      });
+      const evt2Id = randomUUID();
+      const gen2 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt2Id,
           eligibleFileCount: 1,
         },
       });
 
-      // Seed stale generation 0 rows with parent -> child symbol hierarchy
-      await prisma.repositoryIndex.update({ where: { id: index.id }, data: { generation: 2 } });
+      // Seed stale generation 1 rows with parent -> child symbol hierarchy
       await prisma.repositorySymbol.createMany({
         data: [
           {
@@ -247,34 +331,36 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(await findVisibleCompletedIndex(prisma, rev.id, '0.1.0')).toBeNull();
 
       // Simulate active unexpired lease -> second claim throws ActiveLeaseHeldError
-      await prisma.repositoryIndex.update({
-        where: { id: index.id },
+      await prisma.repositoryIndexGeneration.update({
+        where: { id: gen2.id },
         data: {
           status: 'RUNNING',
           claimToken: 'live-worker',
           leaseExpiresAt: new Date(Date.now() + 60_000),
+          queuedOutboxEventId: null,
         },
       });
-      const makeIdxJob = (gen: number) =>
+      const makeIdxJob = (generationId: string, gen: number, outboxEventId: string) =>
         ({
-          id: buildIndexingJobId(index.id, gen),
+          id: buildIndexingJobId(generationId, outboxEventId),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha: COMMIT_SHA,
             analyzerVersion: '0.1.0',
             generation: gen,
-            outboxEventId: randomUUID(),
+            outboxEventId,
           },
-          opts: { attempts: 3 },
+          opts: { attempts: 1 },
           attemptsMade: 0,
         }) as unknown as Job;
 
       await expect(
-        processRepositoryIndexing(makeIdxJob(2), prisma, logger, {
+        processRepositoryIndexing(makeIdxJob(gen2.id, 2, evt2Id), prisma, logger, {
           deps: {
             analyzerClient: {
               getVersion: vi.fn(async () => VERSION_INFO),
@@ -284,21 +370,34 @@ describe('repository-indexing PostgreSQL integration', () => {
         }),
       ).rejects.toThrow(ActiveLeaseHeldError);
 
-      // Expire the lease and run durable recovery -> bumps generation to 3 and emits outbox event
-      await prisma.repositoryIndex.update({
-        where: { id: index.id },
+      // Expire the lease and run durable recovery -> marks gen 2 FAILED and allocates gen 3
+      await prisma.repositoryIndexGeneration.update({
+        where: { id: gen2.id },
         data: { leaseExpiresAt: new Date(Date.now() - 5_000) },
       });
       const recovered = await recoverExpiredIndexes(prisma, logger, { batchSize: 10 });
-      expect(recovered.some((r) => r.id === index.id && r.generation === 3)).toBe(true);
+      const rec3 = recovered.find((r) => r.id === index.id && r.generation === 3);
+      expect(rec3).toBeDefined();
 
-      // Stale generation 2 job is skipped safely
-      const staleOut = await processRepositoryIndexing(makeIdxJob(2), prisma, logger, {
-        deps: {
-          analyzerClient: { getVersion: vi.fn(async () => VERSION_INFO), analyzeSymbols: vi.fn() },
+      // Stale generation 2 job is skipped safely (gen 2 is now FAILED)
+      const staleOut = await processRepositoryIndexing(
+        makeIdxJob(gen2.id, 2, evt2Id),
+        prisma,
+        logger,
+        {
+          deps: {
+            analyzerClient: {
+              getVersion: vi.fn(async () => VERSION_INFO),
+              analyzeSymbols: vi.fn(),
+            },
+          },
         },
+      );
+      expect(staleOut).toEqual({ status: 'skipped', reason: 'failed' });
+
+      const gen3 = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+        where: { id: rec3!.generationId },
       });
-      expect(staleOut).toEqual({ status: 'skipped', reason: 'stale_generation' });
 
       // Generation 3 runs, inserts child -> parent symbols ordered safely, completes, and cleans up gen 1
       const analyzeSymbols = vi.fn(
@@ -368,14 +467,19 @@ describe('repository-indexing PostgreSQL integration', () => {
         }),
       );
 
-      const done = await processRepositoryIndexing(makeIdxJob(3), prisma, logger, {
-        deps: {
-          analyzerClient: { getVersion: vi.fn(async () => VERSION_INFO), analyzeSymbols },
-          readBlobs: async () => [
-            { objectSha: BLOB_SHA, sizeBytes: 12, content: 'class Parent{}' },
-          ],
+      const done = await processRepositoryIndexing(
+        makeIdxJob(gen3.id, 3, gen3.queuedOutboxEventId!),
+        prisma,
+        logger,
+        {
+          deps: {
+            analyzerClient: { getVersion: vi.fn(async () => VERSION_INFO), analyzeSymbols },
+            readBlobs: async () => [
+              { objectSha: BLOB_SHA, sizeBytes: 12, content: 'class Parent{}' },
+            ],
+          },
         },
-      });
+      );
       expect(done.status).toBe('completed');
       expect(done.symbolCount).toBe(2);
 
@@ -399,9 +503,9 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(reClean.cleanedGenerations).toEqual([]);
     } finally {
       await prisma.outboxEvent.deleteMany({
-        where: { aggregateType: 'RepositoryIndex' },
+        where: { aggregateType: 'RepositoryIndexGeneration' },
       });
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -422,11 +526,30 @@ describe('repository-indexing PostgreSQL integration', () => {
       const activeIndex = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'RUNNING',
+          generationCounter: 2,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: activeIndex.id,
+          generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'FAILED',
+          eligibleFileCount: 1,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: activeIndex.id,
           generation: 2,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'RUNNING',
+          claimToken: 'active-worker',
+          leaseExpiresAt: new Date(Date.now() + 60_000),
           eligibleFileCount: 1,
         },
       });
@@ -494,11 +617,18 @@ describe('repository-indexing PostgreSQL integration', () => {
       const failedIndex = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.2.0',
           idempotencyKey: `${rev.id}:0.2.0`,
-          status: 'FAILED',
+          generationCounter: 1,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: failedIndex.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'FAILED',
           eligibleFileCount: 1,
         },
       });
@@ -540,7 +670,7 @@ describe('repository-indexing PostgreSQL integration', () => {
         false,
       );
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -589,14 +719,23 @@ describe('repository-indexing PostgreSQL integration', () => {
         },
       });
 
+      const evt1Id = randomUUID();
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1Id,
           eligibleFileCount: 2,
         },
       });
@@ -645,19 +784,20 @@ describe('repository-indexing PostgreSQL integration', () => {
       });
 
       const job = {
-        id: buildIndexingJobId(index.id, 1),
+        id: buildIndexingJobId(gen1.id, evt1Id),
         data: {
           schemaVersion: 'v1',
           indexId: index.id,
+          generationId: gen1.id,
           inventoryId: inv.id,
           revisionId: rev.id,
           repositoryId: repo.id,
           commitSha: COMMIT_SHA,
           analyzerVersion: '0.1.0',
           generation: 1,
-          outboxEventId: randomUUID(),
+          outboxEventId: evt1Id,
         },
-        opts: { attempts: 3 },
+        opts: { attempts: 1 },
         attemptsMade: 0,
       } as unknown as Job;
 
@@ -696,22 +836,30 @@ describe('repository-indexing PostgreSQL integration', () => {
       ).rejects.toThrow(/Conflicting batch digest/i);
       expect(analyzeChanged).not.toHaveBeenCalled();
 
-      const afterConflict = await prisma.repositoryIndex.findUnique({ where: { id: index.id } });
+      const afterConflict = await prisma.repositoryIndexGeneration.findUnique({
+        where: { id: gen1.id },
+      });
       expect(afterConflict!.status).toBe('FAILED');
       expect(afterConflict!.errorCode).toBe('BATCH_DIGEST_CONFLICT');
       // Nothing visible while FAILED
       expect(await findVisibleCompletedIndex(prisma, rev.id, '0.1.0')).toBeNull();
 
       // 2. Start fresh generation 2 with consistent config & verify exact split replay
+      const evt2Id = randomUUID();
       await prisma.repositoryIndex.update({
         where: { id: index.id },
+        data: { generationCounter: 2 },
+      });
+      const gen2 = await prisma.repositoryIndexGeneration.create({
         data: {
-          status: 'QUEUED',
+          indexId: index.id,
           generation: 2,
-          errorCode: null,
-          errorMessage: null,
-          claimToken: null,
-          leaseExpiresAt: null,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt2Id,
+          supersededFromGeneration: 1,
+          eligibleFileCount: 2,
         },
       });
       await prisma.repositoryIndexBatch.create({
@@ -740,8 +888,13 @@ describe('repository-indexing PostgreSQL integration', () => {
 
       const job2 = {
         ...job,
-        id: buildIndexingJobId(index.id, 2),
-        data: { ...(job.data as Record<string, unknown>), generation: 2 },
+        id: buildIndexingJobId(gen2.id, evt2Id),
+        data: {
+          ...(job.data as Record<string, unknown>),
+          generationId: gen2.id,
+          generation: 2,
+          outboxEventId: evt2Id,
+        },
       } as unknown as Job;
       const analyzeReplay = vi.fn(async (req: AnalyzeSymbolsRequest) => makeResp(req));
       const done = await processRepositoryIndexing(job2, prisma, logger, {
@@ -768,7 +921,7 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(visible!.batches.map((b) => b.batchIndex).sort()).toEqual([2, 3]);
       expect(visible!.fileOutcomes).toHaveLength(2);
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -789,11 +942,18 @@ describe('repository-indexing PostgreSQL integration', () => {
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'COMPLETED',
+          generationCounter: 1,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'COMPLETED',
         },
       });
 
@@ -1035,7 +1195,7 @@ describe('repository-indexing PostgreSQL integration', () => {
       });
       expect(validExternal.externalPackage).toBe('zod');
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -1056,11 +1216,36 @@ describe('repository-indexing PostgreSQL integration', () => {
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'COMPLETED',
+          generationCounter: 2,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'FAILED',
+          retentionStatus: 'PURGING',
+          purgeStartedAt: new Date(),
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 2,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'COMPLETED',
+        },
+      });
+      await prisma.repositoryIndex.update({
+        where: { id: index.id },
+        data: {
+          currentGenerationIndexId: index.id,
+          currentGeneration: 2,
         },
       });
 
@@ -1192,7 +1377,7 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(visible!.semanticProjects).toHaveLength(1);
       expect(visible!.symbolEdges).toHaveLength(1);
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -1295,14 +1480,23 @@ describe('repository-indexing PostgreSQL integration', () => {
         where: { id: inv.id },
         data: { status: 'COMPLETED', eligibleCount: 5 },
       });
+      const evt1Id = randomUUID();
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1Id,
         },
       });
 
@@ -1435,48 +1629,52 @@ describe('repository-indexing PostgreSQL integration', () => {
           content: filesBySha[sha]!,
         }));
 
-      // 1. Simulate crash after Project A completes and before Project B finishes
+      // 1. Simulate crash/timeout after Project A completes and before Project B finishes
       let semanticInvocations: string[] = [];
-      await expect(
-        processRepositoryIndexing(
-          {
-            id: buildIndexingJobId(index.id, 1),
-            data: {
-              schemaVersion: 'v1',
-              indexId: index.id,
-              inventoryId: inv.id,
-              revisionId: rev.id,
-              repositoryId: repo.id,
-              commitSha: COMMIT_SHA,
-              analyzerVersion: '0.1.0',
-              generation: 1,
-              outboxEventId: randomUUID(),
-            },
-            opts: { attempts: 3 },
-            attemptsMade: 0,
-          } as unknown as Job,
-          prisma,
-          logger,
-          {
-            config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
-            deps: {
-              analyzerClient: makeAnalyzerClient(),
-              readBlobs,
-              runSemanticSubprocess: async (opts) => {
-                semanticInvocations.push(opts.request.projectKey);
-                if (opts.request.projectKey === 'packages/b/tsconfig.json') {
-                  throw new SemanticSubprocessError(
-                    'SEMANTIC_TIMEOUT',
-                    'simulated crash/timeout',
-                    true,
-                  );
-                }
-                return runSemanticSubprocess(opts);
-              },
+      const midOutcome = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(gen1.id, evt1Id),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            generationId: gen1.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 1,
+            outboxEventId: evt1Id,
+          },
+          opts: { attempts: 1 },
+          attemptsMade: 0,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          config: {
+            snapshotStorageDir: './tmp',
+            enableCompilerEnrichment: true,
+            maxExecutionAttempts: 3,
+          },
+          deps: {
+            analyzerClient: makeAnalyzerClient(),
+            readBlobs,
+            runSemanticSubprocess: async (opts) => {
+              semanticInvocations.push(opts.request.projectKey);
+              if (opts.request.projectKey === 'packages/b/tsconfig.json') {
+                throw new SemanticSubprocessError(
+                  'SEMANTIC_TIMEOUT',
+                  'simulated crash/timeout',
+                  true,
+                );
+              }
+              return runSemanticSubprocess(opts);
             },
           },
-        ),
-      ).rejects.toMatchObject({ code: 'SEMANTIC_TIMEOUT' });
+        },
+      );
+      expect(midOutcome).toMatchObject({ status: 'requeued', reason: 'SEMANTIC_TIMEOUT' });
 
       expect(semanticInvocations).toEqual([
         'packages/a/tsconfig.json',
@@ -1493,24 +1691,30 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(midProjects[0]!.projectKey).toBe('packages/a/tsconfig.json');
       expect(await findVisibleCompletedIndex(prisma, rev.id, '0.1.0')).toBeNull();
 
+      const midGen1 = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+        where: { id: gen1.id },
+      });
+      expect(midGen1.queuedOutboxEventId).toBeTruthy();
+
       // 2. Retry same generation: Project A must replay from ledger without invoking subprocess
       semanticInvocations = [];
       const completed = await processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, 1),
+          id: buildIndexingJobId(gen1.id, midGen1.queuedOutboxEventId!),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: gen1.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha: COMMIT_SHA,
             analyzerVersion: '0.1.0',
             generation: 1,
-            outboxEventId: randomUUID(),
+            outboxEventId: midGen1.queuedOutboxEventId!,
           },
-          opts: { attempts: 3 },
-          attemptsMade: 1,
+          opts: { attempts: 1 },
+          attemptsMade: 0,
         } as unknown as Job,
         prisma,
         logger,
@@ -1553,7 +1757,7 @@ describe('repository-indexing PostgreSQL integration', () => {
         ),
       ).toBe(true);
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   }, 30_000);
 
@@ -1566,14 +1770,23 @@ describe('repository-indexing PostgreSQL integration', () => {
         where: { id: inv.id },
         data: { status: 'COMPLETED', eligibleCount: 1 },
       });
+      const evt1Id = randomUUID();
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1Id,
         },
       });
 
@@ -1602,17 +1815,18 @@ describe('repository-indexing PostgreSQL integration', () => {
       // Simulate generation advancing (lease stolen) mid-semantic-subprocess
       const outcome = await processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, 1),
+          id: buildIndexingJobId(gen1.id, evt1Id),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: gen1.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha: COMMIT_SHA,
             analyzerVersion: '0.1.0',
             generation: 1,
-            outboxEventId: randomUUID(),
+            outboxEventId: evt1Id,
           },
           opts: { attempts: 1 },
           attemptsMade: 0,
@@ -1669,10 +1883,30 @@ describe('repository-indexing PostgreSQL integration', () => {
               { objectSha: BLOB_SHA, sizeBytes: 30, content: 'export function fn() { fn(); }\n' },
             ],
             runSemanticSubprocess: async (opts) => {
-              // Steal ownership to generation 2 while subprocess is "running"
+              // Steal ownership by failing gen 1 and allocating gen 2 while subprocess is "running"
+              await prisma.repositoryIndexGeneration.update({
+                where: { id: gen1.id },
+                data: {
+                  status: 'FAILED',
+                  claimToken: null,
+                  leaseExpiresAt: null,
+                  errorCode: 'WORKER_LEASE_EXPIRED',
+                },
+              });
               await prisma.repositoryIndex.update({
                 where: { id: index.id },
-                data: { generation: 2, status: 'QUEUED', claimToken: null, leaseExpiresAt: null },
+                data: { generationCounter: 2 },
+              });
+              await prisma.repositoryIndexGeneration.create({
+                data: {
+                  indexId: index.id,
+                  generation: 2,
+                  inventoryId: inv.id,
+                  revisionId: rev.id,
+                  status: 'QUEUED',
+                  queuedOutboxEventId: randomUUID(),
+                  supersededFromGeneration: 1,
+                },
               });
               return {
                 projectKey: opts.request.projectKey,
@@ -1718,11 +1952,13 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(gen1Edges).toBe(0);
       expect(gen1Projects).toBe(0);
 
-      const latest = await prisma.repositoryIndex.findUniqueOrThrow({ where: { id: index.id } });
-      expect(latest.generation).toBe(2);
-      expect(latest.status).toBe('QUEUED');
+      const latestGen2 = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+        where: { indexId_generation: { indexId: index.id, generation: 2 } },
+      });
+      expect(latestGen2.generation).toBe(2);
+      expect(latestGen2.status).toBe('QUEUED');
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -1735,14 +1971,23 @@ describe('repository-indexing PostgreSQL integration', () => {
         where: { id: inv.id },
         data: { status: 'COMPLETED', eligibleCount: 1 },
       });
+      const evt1Id = randomUUID();
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1Id,
         },
       });
 
@@ -1815,17 +2060,18 @@ describe('repository-indexing PostgreSQL integration', () => {
       await expect(
         processRepositoryIndexing(
           {
-            id: buildIndexingJobId(index.id, 1),
+            id: buildIndexingJobId(gen1.id, evt1Id),
             data: {
               schemaVersion: 'v1',
               indexId: index.id,
+              generationId: gen1.id,
               inventoryId: inv.id,
               revisionId: rev.id,
               repositoryId: repo.id,
               commitSha: COMMIT_SHA,
               analyzerVersion: '0.1.0',
               generation: 1,
-              outboxEventId: randomUUID(),
+              outboxEventId: evt1Id,
             },
             opts: { attempts: 1 },
             attemptsMade: 0,
@@ -1940,11 +2186,13 @@ describe('repository-indexing PostgreSQL integration', () => {
         }),
       ).toBe(0);
 
-      const latest = await prisma.repositoryIndex.findUniqueOrThrow({ where: { id: index.id } });
+      const latest = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+        where: { id: gen1.id },
+      });
       expect(latest.status).toBe('FAILED');
       expect(latest.claimToken).toBeNull();
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -2020,30 +2268,40 @@ describe('repository-indexing PostgreSQL integration', () => {
         where: { id: inv.id },
         data: { status: 'COMPLETED', eligibleCount: 4 },
       });
+      const evt1Id = randomUUID();
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1Id,
         },
       });
 
       const out = await processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, 1),
+          id: buildIndexingJobId(gen1.id, evt1Id),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: gen1.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha: COMMIT_SHA,
             analyzerVersion: '0.1.0',
             generation: 1,
-            outboxEventId: randomUUID(),
+            outboxEventId: evt1Id,
           },
           opts: { attempts: 1 },
           attemptsMade: 0,
@@ -2099,7 +2357,7 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(projects[0]!.failureReason).toBeTruthy();
       expect(projects[1]!.failureReason).toBeNull();
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 
@@ -2175,14 +2433,23 @@ describe('repository-indexing PostgreSQL integration', () => {
         where: { id: inv.id },
         data: { status: 'COMPLETED', eligibleCount: 4 },
       });
+      const evt1Id = randomUUID();
       const index = await prisma.repositoryIndex.create({
         data: {
           revisionId: rev.id,
-          inventoryId: inv.id,
           analyzerVersion: '0.1.0',
           idempotencyKey: `${rev.id}:0.1.0`,
-          status: 'QUEUED',
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
           generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1Id,
         },
       });
 
@@ -2213,48 +2480,49 @@ describe('repository-indexing PostgreSQL integration', () => {
 
       // 1. Graceful shutdown during Project B semantic execution
       const shutdownController = new AbortController();
-      await expect(
-        processRepositoryIndexing(
-          {
-            id: buildIndexingJobId(index.id, 1),
-            data: {
-              schemaVersion: 'v1',
-              indexId: index.id,
-              inventoryId: inv.id,
-              revisionId: rev.id,
-              repositoryId: repo.id,
-              commitSha: COMMIT_SHA,
-              analyzerVersion: '0.1.0',
-              generation: 1,
-              outboxEventId: randomUUID(),
-            },
-            opts: { attempts: 3 },
-            attemptsMade: 0,
-          } as unknown as Job,
-          prisma,
-          logger,
-          {
-            shutdownSignal: shutdownController.signal,
-            config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
-            deps: {
-              analyzerClient,
-              readBlobs,
-              runSemanticSubprocess: async (opts) => {
-                if (opts.request.projectKey === 'packages/b/tsconfig.json') {
-                  shutdownController.abort();
-                }
-                return runSemanticSubprocess(opts);
-              },
+      const shutdownOutcome = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(gen1.id, evt1Id),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            generationId: gen1.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 1,
+            outboxEventId: evt1Id,
+          },
+          opts: { attempts: 1 },
+          attemptsMade: 0,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          shutdownSignal: shutdownController.signal,
+          config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true },
+          deps: {
+            analyzerClient,
+            readBlobs,
+            runSemanticSubprocess: async (opts) => {
+              if (opts.request.projectKey === 'packages/b/tsconfig.json') {
+                shutdownController.abort();
+              }
+              return runSemanticSubprocess(opts);
             },
           },
-        ),
-      ).rejects.toMatchObject({ code: 'INDEX_WORKER_SHUTDOWN' });
+        },
+      );
+      expect(shutdownOutcome).toMatchObject({ status: 'requeued', reason: 'shutdown' });
 
-      const afterShutdown = await prisma.repositoryIndex.findUniqueOrThrow({
-        where: { id: index.id },
+      const afterShutdown = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+        where: { id: gen1.id },
       });
       expect(afterShutdown.status).toBe('QUEUED');
       expect(afterShutdown.generation).toBe(1);
+      expect(afterShutdown.queuedOutboxEventId).toBeTruthy();
       expect(
         await prisma.repositorySemanticProject.count({
           where: { indexId: index.id, generation: 1 },
@@ -2265,20 +2533,21 @@ describe('repository-indexing PostgreSQL integration', () => {
       const gen1Invocations: string[] = [];
       const gen1Res = await processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, 1),
+          id: buildIndexingJobId(gen1.id, afterShutdown.queuedOutboxEventId!),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: gen1.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha: COMMIT_SHA,
             analyzerVersion: '0.1.0',
             generation: 1,
-            outboxEventId: randomUUID(),
+            outboxEventId: afterShutdown.queuedOutboxEventId!,
           },
-          opts: { attempts: 3 },
-          attemptsMade: 1,
+          opts: { attempts: 1 },
+          attemptsMade: 0,
         } as unknown as Job,
         prisma,
         logger,
@@ -2298,24 +2567,37 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(gen1Invocations).toEqual(['packages/b/tsconfig.json']);
 
       // 3. Advance to generation 2 and re-run: must NOT reuse generation 1 semantic ledger rows
+      const evt2Id = randomUUID();
       await prisma.repositoryIndex.update({
         where: { id: index.id },
-        data: { generation: 2, status: 'QUEUED', claimToken: null, leaseExpiresAt: null },
+        data: { generationCounter: 2 },
+      });
+      const gen2 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt2Id,
+          supersededFromGeneration: 1,
+        },
       });
       const gen2Invocations: string[] = [];
       const gen2Res = await processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, 2),
+          id: buildIndexingJobId(gen2.id, evt2Id),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: gen2.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha: COMMIT_SHA,
             analyzerVersion: '0.1.0',
             generation: 2,
-            outboxEventId: randomUUID(),
+            outboxEventId: evt2Id,
           },
           opts: { attempts: 1 },
           attemptsMade: 0,
@@ -2349,7 +2631,524 @@ describe('repository-indexing PostgreSQL integration', () => {
         }),
       ).toBe(2);
     } finally {
-      await prisma.repository.delete({ where: { id: repo.id } });
+      await deleteTestRepository(prisma, repo.id);
     }
   }, 30_000);
+
+  it('enforces Stage 3.1A-0 terminal immutability triggers, retention transitions, and delete guards', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+    try {
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          generationCounter: 1,
+        },
+      });
+      const gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'COMPLETED',
+          symbolCount: 5,
+          effectiveVersionHash: VERSION_HASH,
+          completedAt: new Date(),
+        },
+      });
+
+      // 1. Terminal metadata is immutable at the database level
+      await expect(
+        prisma.$executeRaw`
+          UPDATE repository_index_generations
+          SET symbol_count = 999
+          WHERE id = ${gen1.id}
+        `,
+      ).rejects.toThrow(/immutable/i);
+
+      await expect(
+        prisma.$executeRaw`
+          UPDATE repository_index_generations
+          SET status = 'QUEUED', queued_outbox_event_id = ${randomUUID()}
+          WHERE id = ${gen1.id}
+        `,
+      ).rejects.toThrow(/immutable|transition/i);
+
+      // 2. Direct DELETE of a RETAINED generation is blocked while parent RepositoryIndex exists
+      await expect(
+        prisma.repositoryIndexGeneration.delete({ where: { id: gen1.id } }),
+      ).rejects.toThrow(/RETAINED|PURGING/i);
+
+      // 3. RETAINED -> PURGING is allowed once with purge_started_at, PURGING -> RETAINED is forbidden
+      const purgeStartedAt = new Date();
+      await prisma.$executeRaw`
+        UPDATE repository_index_generations
+        SET retention_status = 'PURGING'::"GenerationRetentionStatus",
+            purge_started_at = ${purgeStartedAt}
+        WHERE id = ${gen1.id}
+      `;
+
+      await expect(
+        prisma.$executeRaw`
+          UPDATE repository_index_generations
+          SET retention_status = 'RETAINED'::"GenerationRetentionStatus"
+          WHERE id = ${gen1.id}
+        `,
+      ).rejects.toThrow(/PURGING|RETAINED|transition/i);
+
+      // 4. Child rows with ON DELETE RESTRICT still protect a PURGING generation until cleaned
+      await prisma.repositoryIndexBatch.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          batchIndex: 0,
+          batchDigest: VERSION_HASH,
+          fileCount: 1,
+          symbolCount: 0,
+          edgeCount: 0,
+          diagnosticCount: 0,
+          status: 'COMPLETED',
+        },
+      });
+      await expect(
+        prisma.repositoryIndexGeneration.delete({ where: { id: gen1.id } }),
+      ).rejects.toThrow();
+
+      await cleanupGenerationChildRows(prisma, {
+        indexId: index.id,
+        generation: 1,
+        deleteGenerationRecord: true,
+      });
+      expect(
+        await prisma.repositoryIndexGeneration.findUnique({ where: { id: gen1.id } }),
+      ).toBeNull();
+    } finally {
+      await deleteTestRepository(prisma, repo.id);
+    }
+  });
+
+  it('enforces queuedOutboxEventId fencing, uq_active_index_generation, pointer replacement, and inventory RESTRICT', async () => {
+    if (!dbAvailable) return;
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+    try {
+      const evt1 = randomUUID();
+      const index = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          analyzerVersion: '0.1.0',
+          idempotencyKey: `${rev.id}:0.1.0`,
+          generationCounter: 2,
+        },
+      });
+      await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'COMPLETED',
+          completedAt: new Date(),
+        },
+      });
+      const gen2 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: index.id,
+          generation: 2,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt1,
+        },
+      });
+
+      // 1. uq_active_index_generation rejects a second concurrent QUEUED/RUNNING generation
+      await expect(
+        prisma.repositoryIndexGeneration.create({
+          data: {
+            indexId: index.id,
+            generation: 3,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            status: 'RUNNING',
+            claimToken: 'dup-active',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // 2. Stale outbox event cannot claim gen2 or pass dispatcher fencing
+      const staleEventId = randomUUID();
+      const outboxStore = createPrismaOutboxStore(prisma);
+      expect(
+        await outboxStore.isIndexingGenerationCurrent!({
+          indexId: index.id,
+          generationId: gen2.id,
+          generation: 2,
+          outboxEventId: staleEventId,
+        }),
+      ).toBe(false);
+      expect(
+        await outboxStore.isIndexingGenerationCurrent!({
+          indexId: index.id,
+          generationId: gen2.id,
+          generation: 2,
+          outboxEventId: evt1,
+        }),
+      ).toBe(true);
+
+      const staleSkip = await processRepositoryIndexing(
+        {
+          id: buildIndexingJobId(gen2.id, staleEventId),
+          data: {
+            schemaVersion: 'v1',
+            indexId: index.id,
+            generationId: gen2.id,
+            inventoryId: inv.id,
+            revisionId: rev.id,
+            repositoryId: repo.id,
+            commitSha: COMMIT_SHA,
+            analyzerVersion: '0.1.0',
+            generation: 2,
+            outboxEventId: staleEventId,
+          },
+          opts: { attempts: 1 },
+          attemptsMade: 0,
+        } as unknown as Job,
+        prisma,
+        logger,
+        {
+          deps: {
+            analyzerClient: {
+              getVersion: vi.fn(async () => VERSION_INFO),
+              analyzeSymbols: vi.fn(),
+            },
+          },
+        },
+      );
+      expect(staleSkip).toEqual({ status: 'skipped', reason: 'stale_outbox_event' });
+
+      // Complete gen2 (QUEUED -> RUNNING -> COMPLETED) and set pointer to 2
+      await prisma.repositoryIndexGeneration.update({
+        where: { id: gen2.id },
+        data: { status: 'RUNNING', claimToken: 'test-claim', queuedOutboxEventId: null },
+      });
+      await prisma.repositoryIndexGeneration.update({
+        where: { id: gen2.id },
+        data: { status: 'COMPLETED', claimToken: null, completedAt: new Date() },
+      });
+      await prisma.repositoryIndex.update({
+        where: { id: index.id },
+        data: { currentGenerationIndexId: index.id, currentGeneration: 2 },
+      });
+
+      // 3. Downstream reference blocks purge cleanly
+      const blocked = await markGenerationForPurge(prisma, {
+        indexId: index.id,
+        generation: 2,
+        hasDownstreamReferences: async () => true,
+      });
+      expect(blocked).toBe('blocked_by_reference');
+      expect(
+        (await prisma.repositoryIndexGeneration.findUniqueOrThrow({ where: { id: gen2.id } }))
+          .retentionStatus,
+      ).toBe('RETAINED');
+
+      // 4. Purging gen2 atomically repoints currentGeneration to gen1; purging gen1 sets NULL
+      expect(await markGenerationForPurge(prisma, { indexId: index.id, generation: 2 })).toBe(
+        'marked',
+      );
+      const afterPurge2 = await prisma.repositoryIndex.findUniqueOrThrow({
+        where: { id: index.id },
+      });
+      expect(afterPurge2.currentGeneration).toBe(1);
+      expect(afterPurge2.currentGenerationIndexId).toBe(index.id);
+
+      expect(await markGenerationForPurge(prisma, { indexId: index.id, generation: 1 })).toBe(
+        'marked',
+      );
+      const afterPurge1 = await prisma.repositoryIndex.findUniqueOrThrow({
+        where: { id: index.id },
+      });
+      expect(afterPurge1.currentGeneration).toBeNull();
+      expect(afterPurge1.currentGenerationIndexId).toBeNull();
+
+      // 5. Cross-generation child FK is rejected (gen2 edge referencing gen1 symbol)
+      await prisma.repositorySymbol.create({
+        data: {
+          indexId: index.id,
+          generation: 1,
+          symbolId: PARENT_SYM_ID,
+          filePath: 'src/index.ts',
+          name: 'fn1',
+          kind: 'FUNCTION',
+          overloadIndex: 0,
+          parametersJson: [],
+          startLine: 1,
+          startColumn: 1,
+          endLine: 1,
+          endColumn: 10,
+          language: 'typescript',
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+      await expect(
+        prisma.repositorySymbolEdge.create({
+          data: {
+            indexId: index.id,
+            generation: 2,
+            edgeId: '8'.repeat(64),
+            edgeKind: 'CALLS',
+            sourceFilePath: 'src/index.ts',
+            sourceSymbolId: PARENT_SYM_ID,
+            targetFilePath: 'src/index.ts',
+            targetSymbolId: PARENT_SYM_ID,
+            rawName: 'fn1',
+            resolutionStatus: 'RESOLVED_INTERNAL',
+            startLine: 1,
+            startColumn: 1,
+            endLine: 1,
+            endColumn: 10,
+            semanticSource: 'TS_COMPILER_API',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // 6. RepositoryInventory cannot be deleted while retained/purging generation references it
+      await expect(prisma.repositoryInventory.delete({ where: { id: inv.id } })).rejects.toThrow();
+
+      // Dispatch outbox uses attempts: 1 and generationId-based jobId
+      const add = vi.fn(async () => ({ id: 'ok' }) as unknown as Job);
+      const evt2 = randomUUID();
+      const idx2 = await prisma.repositoryIndex.create({
+        data: {
+          revisionId: rev.id,
+          analyzerVersion: '0.2.0',
+          idempotencyKey: `${rev.id}:0.2.0`,
+          generationCounter: 1,
+        },
+      });
+      const idx2Gen1 = await prisma.repositoryIndexGeneration.create({
+        data: {
+          indexId: idx2.id,
+          generation: 1,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          status: 'QUEUED',
+          queuedOutboxEventId: evt2,
+        },
+      });
+      await prisma.outboxEvent.create({
+        data: {
+          id: evt2,
+          eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
+          aggregateType: 'RepositoryIndexGeneration',
+          aggregateId: idx2Gen1.id,
+          payload: {
+            schemaVersion: 'v1',
+            indexId: idx2.id,
+            generationId: idx2Gen1.id,
+            repositoryId: repo.id,
+            revisionId: rev.id,
+            commitSha: COMMIT_SHA,
+            inventoryId: inv.id,
+            generation: 1,
+            analyzerVersion: '0.2.0',
+          },
+        },
+      });
+      const dispatched = await dispatchOutboxBatch(
+        outboxStore,
+        { ingestion: { add }, indexing: { add } },
+        logger,
+        { batchSize: 10 },
+      );
+      expect(dispatched.published).toBeGreaterThanOrEqual(1);
+      expect(add).toHaveBeenCalledWith(
+        OUTBOX_EVENT_INDEXING_REQUESTED,
+        expect.objectContaining({ generationId: idx2Gen1.id }),
+        expect.objectContaining({
+          jobId: buildIndexingJobId(idx2Gen1.id, evt2),
+          attempts: 1,
+        }),
+      );
+    } finally {
+      await prisma.outboxEvent.deleteMany({
+        where: { aggregateType: 'RepositoryIndexGeneration' },
+      });
+      await deleteTestRepository(prisma, repo.id);
+    }
+  });
+
+  it('verifies Stage 3.1A-0 migration SQL fails closed on stale child rows and backfills valid historical data in a disposable schema', async () => {
+    if (!dbAvailable) return;
+    const schemaName = `test_mig_31a0_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const migrationPath = path.resolve(
+      process.cwd(),
+      '../../packages/database/prisma/migrations/20261218221000_immutable_repository_index_generations/migration.sql',
+    );
+    const migrationSql = await fs.readFile(migrationPath, 'utf8');
+
+    try {
+      await prisma.$executeRawUnsafe(`CREATE SCHEMA "${schemaName}"`);
+
+      // Seed pre-migration tables inside disposable schema
+      const setupSql = `
+        CREATE TYPE "IndexingStatus" AS ENUM ('PENDING', 'QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED');
+        CREATE TYPE "IndexSemanticStatus" AS ENUM ('FULL', 'DEGRADED', 'SKIPPED');
+        CREATE TABLE "repository_revisions" (
+          "id" TEXT NOT NULL PRIMARY KEY
+        );
+        CREATE TABLE "repository_inventories" (
+          "id" TEXT NOT NULL PRIMARY KEY,
+          "revision_id" TEXT NOT NULL REFERENCES "repository_revisions"("id") ON DELETE CASCADE,
+          CONSTRAINT "uq_inv_rev" UNIQUE ("id", "revision_id")
+        );
+        CREATE TABLE "repository_indexes" (
+          "id" TEXT NOT NULL PRIMARY KEY,
+          "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updated_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "revision_id" TEXT NOT NULL REFERENCES "repository_revisions"("id") ON DELETE CASCADE,
+          "inventory_id" TEXT NOT NULL,
+          CONSTRAINT "repository_indexes_inventory_id_revision_id_fkey"
+            FOREIGN KEY ("inventory_id", "revision_id") REFERENCES "repository_inventories"("id", "revision_id") ON DELETE CASCADE,
+          "idempotency_key" VARCHAR(200) NOT NULL UNIQUE,
+          "analyzer_version" VARCHAR(64) NOT NULL,
+          "status" "IndexingStatus" NOT NULL DEFAULT 'QUEUED',
+          "generation" INTEGER NOT NULL DEFAULT 1,
+          "claim_token" VARCHAR(128),
+          "attempt_count" INTEGER NOT NULL DEFAULT 0,
+          "lease_expires_at" TIMESTAMPTZ(6),
+          "effective_version_hash" VARCHAR(128),
+          "structural_version_hash" VARCHAR(128),
+          "semantic_version_hash" VARCHAR(128),
+          "semantic_status" "IndexSemanticStatus" NOT NULL DEFAULT 'SKIPPED',
+          "semantic_failure_reason" VARCHAR(500),
+          "eligible_file_count" INTEGER NOT NULL DEFAULT 0,
+          "indexed_file_count" INTEGER NOT NULL DEFAULT 0,
+          "aborted_file_count" INTEGER NOT NULL DEFAULT 0,
+          "skipped_file_count" INTEGER NOT NULL DEFAULT 0,
+          "symbol_count" INTEGER NOT NULL DEFAULT 0,
+          "edge_count" INTEGER NOT NULL DEFAULT 0,
+          "symbol_edge_count" INTEGER NOT NULL DEFAULT 0,
+          "semantic_project_count" INTEGER NOT NULL DEFAULT 0,
+          "semantic_failed_project_count" INTEGER NOT NULL DEFAULT 0,
+          "diagnostic_count" INTEGER NOT NULL DEFAULT 0,
+          "duration_ms" INTEGER,
+          "started_at" TIMESTAMPTZ(6),
+          "completed_at" TIMESTAMPTZ(6),
+          "error_code" VARCHAR(100),
+          "error_message" VARCHAR(1000),
+          CONSTRAINT "uq_ri_id_gen" UNIQUE ("id", "generation")
+        );
+        CREATE TABLE "outbox_events" (
+          "id" TEXT NOT NULL PRIMARY KEY,
+          "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "event_type" TEXT NOT NULL,
+          "aggregate_type" TEXT NOT NULL,
+          "aggregate_id" TEXT NOT NULL,
+          "payload" JSONB NOT NULL,
+          "status" TEXT NOT NULL DEFAULT 'PENDING'
+        );
+        CREATE TABLE "repository_index_batches" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_index_batches_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "repository_symbols" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_symbols_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "repository_module_edges" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_module_edges_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "repository_index_file_outcomes" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_index_file_outcomes_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "repository_index_diagnostics" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_index_diagnostics_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "repository_semantic_projects" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_semantic_projects_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "repository_symbol_edges" (
+          "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          "index_id" TEXT NOT NULL,
+          "generation" INTEGER NOT NULL,
+          CONSTRAINT "repository_symbol_edges_index_id_fkey"
+            FOREIGN KEY ("index_id") REFERENCES "repository_indexes"("id") ON DELETE CASCADE
+        );
+      `;
+      const revId = randomUUID();
+      const invId = randomUUID();
+      const idxId = randomUUID();
+      const seedSql = `
+        INSERT INTO "repository_revisions" ("id") VALUES ('${revId}');
+        INSERT INTO "repository_inventories" ("id", "revision_id") VALUES ('${invId}', '${revId}');
+        INSERT INTO "repository_indexes" ("id", "revision_id", "inventory_id", "idempotency_key", "analyzer_version", "status", "generation", "completed_at")
+        VALUES ('${idxId}', '${revId}', '${invId}', '${revId}:0.1.0', '0.1.0', 'COMPLETED', 2, NOW());
+        INSERT INTO "repository_symbols" ("index_id", "generation") VALUES ('${idxId}', 1);
+      `;
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SET LOCAL search_path TO "${schemaName}"`);
+        for (const stmt of [...splitPgStatements(setupSql), ...splitPgStatements(seedSql)]) {
+          await tx.$executeRawUnsafe(stmt);
+        }
+      });
+
+      const migStatements = splitPgStatements(migrationSql);
+      // 1. Preflight fails closed on unrecoverable stale-generation child rows
+      await expect(
+        prisma.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe(`SET LOCAL search_path TO "${schemaName}"`);
+          for (const stmt of migStatements) {
+            await tx.$executeRawUnsafe(stmt);
+          }
+        }),
+      ).rejects.toThrow(/stale/i);
+
+      // 2. Clean stale row (operator action) -> migration succeeds & backfills cleanly
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SET LOCAL search_path TO "${schemaName}"`);
+        await tx.$executeRawUnsafe(`DELETE FROM "repository_symbols" WHERE "generation" = 1`);
+        for (const stmt of migStatements) {
+          await tx.$executeRawUnsafe(stmt);
+        }
+      });
+
+      const backfilled = await prisma.$queryRawUnsafe<
+        Array<{ current_generation: number | null; gen_status: string; gen_num: number }>
+      >(`
+        SELECT ri.current_generation, rig.status::text AS gen_status, rig.generation AS gen_num
+        FROM "${schemaName}".repository_indexes ri
+        JOIN "${schemaName}".repository_index_generations rig
+          ON rig.index_id = ri.id AND rig.generation = ri.current_generation
+      `);
+      expect(backfilled).toEqual([{ current_generation: 2, gen_status: 'COMPLETED', gen_num: 2 }]);
+    } finally {
+      await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+    }
+  });
 });

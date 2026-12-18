@@ -9,6 +9,8 @@ import {
   computeCombinedEffectiveVersionHash,
   DEFAULT_SEMANTIC_RESOURCE_LIMITS,
   INDEXING_CONTRACT_VERSION,
+  OUTBOX_EVENT_INDEXING_REQUESTED,
+  OutboxIndexingRequestedPayloadSchema,
   RepositoryIndexingJobPayloadSchema,
   type SemanticResourceLimits,
   type SemanticStatusUnitResult,
@@ -31,7 +33,11 @@ import {
   type PlannableSourceFile,
   splitBatchDeterministically,
 } from '../indexing/batch-planner.js';
-import { cleanupGenerationChildRows, cleanupOldGenerations } from '../indexing/cleanup.js';
+import {
+  cleanupGenerationChildRows,
+  cleanupOldGenerations,
+  markGenerationForPurge,
+} from '../indexing/cleanup.js';
 import { type GitBlobEntry, readGitBlobsBatch } from '../indexing/git-blob-reader.js';
 import {
   runSemanticEnrichmentPhase,
@@ -57,6 +63,7 @@ export interface IndexingWorkerConfig {
   leaseMs: number;
   cleanupBatchSize: number;
   maxLocalRetries: number;
+  maxExecutionAttempts: number;
   retryBackoffBaseMs: number;
 }
 
@@ -74,6 +81,7 @@ export const DEFAULT_INDEXING_WORKER_CONFIG: IndexingWorkerConfig = {
   leaseMs: 60_000,
   cleanupBatchSize: 500,
   maxLocalRetries: 2,
+  maxExecutionAttempts: 3,
   retryBackoffBaseMs: 25,
 };
 
@@ -149,8 +157,9 @@ export interface ProcessIndexingOptions {
 }
 
 export interface ProcessIndexingOutcome {
-  status: 'completed' | 'skipped';
+  status: 'completed' | 'skipped' | 'requeued';
   reason?: string;
+  nextOutboxEventId?: string;
   eligibleFileCount?: number;
   indexedFileCount?: number;
   abortedFileCount?: number;
@@ -168,8 +177,7 @@ export interface ProcessIndexingOutcome {
 export async function renewIndexLease(
   prisma: PrismaClient,
   input: {
-    indexId: string;
-    generation: number;
+    generationId: string;
     claimToken: string;
     leaseMs: number;
   },
@@ -177,23 +185,21 @@ export async function renewIndexLease(
   if (typeof (prisma as { $executeRaw?: unknown }).$executeRaw === 'function') {
     const leaseSeconds = Math.max(1, Math.ceil(input.leaseMs / 1000));
     const affected = await prisma.$executeRaw`
-      UPDATE repository_indexes
+      UPDATE repository_index_generations
       SET
         lease_expires_at = NOW() + (${leaseSeconds} * INTERVAL '1 second'),
         updated_at = NOW()
-      WHERE id = ${input.indexId}
+      WHERE id = ${input.generationId}
         AND status = 'RUNNING'
-        AND generation = ${input.generation}
         AND claim_token = ${input.claimToken}
     `;
     return affected === 1;
   }
 
-  const updated = await prisma.repositoryIndex.updateMany({
+  const updated = await prisma.repositoryIndexGeneration.updateMany({
     where: {
-      id: input.indexId,
+      id: input.generationId,
       status: 'RUNNING',
-      generation: input.generation,
       claimToken: input.claimToken,
     },
     data: {
@@ -252,50 +258,63 @@ async function defaultSleep(ms: number): Promise<void> {
 }
 
 /**
- * Loads the currently visible completed index for `(revisionId, analyzerVersion)` along with
- * generation-matched child counts. Consumers must always filter by `status = 'COMPLETED'`
- * and match `generation`.
+ * Loads the currently visible completed index generation for `(revisionId, analyzerVersion)` along with
+ * generation-matched child rows.
  */
 export async function findVisibleCompletedIndex(
   prisma: PrismaClient,
   revisionId: string,
   analyzerVersion: string,
 ) {
-  const index = await prisma.repositoryIndex.findFirst({
+  const aggregate = await prisma.repositoryIndex.findUnique({
     where: {
-      revisionId,
-      analyzerVersion,
-      status: 'COMPLETED',
+      revisionId_analyzerVersion: {
+        revisionId,
+        analyzerVersion,
+      },
     },
   });
-  if (!index) return null;
+  if (!aggregate || aggregate.currentGeneration === null) return null;
+
+  const index = await prisma.repositoryIndexGeneration.findUnique({
+    where: {
+      indexId_generation: {
+        indexId: aggregate.id,
+        generation: aggregate.currentGeneration,
+      },
+    },
+  });
+  if (!index || index.status !== 'COMPLETED' || index.retentionStatus !== 'RETAINED') {
+    return null;
+  }
 
   const [symbols, edges, symbolEdges, semanticProjects, fileOutcomes, diagnostics, batches] =
     await Promise.all([
       prisma.repositorySymbol.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
       prisma.repositoryModuleEdge.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
       prisma.repositorySymbolEdge.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
       prisma.repositorySemanticProject.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
       prisma.repositoryIndexFileOutcome.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
       prisma.repositoryIndexDiagnostic.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
       prisma.repositoryIndexBatch.findMany({
-        where: { indexId: index.id, generation: index.generation },
+        where: { indexId: aggregate.id, generation: index.generation },
       }),
     ]);
 
   return {
+    aggregate,
     index,
     symbols,
     edges,
@@ -350,6 +369,7 @@ export async function processRepositoryIndexing(
   const logCtx = {
     jobId: job.id,
     indexId: payload.indexId,
+    generationId: payload.generationId,
     inventoryId: payload.inventoryId,
     revisionId: payload.revisionId,
     repositoryId: payload.repositoryId,
@@ -359,68 +379,95 @@ export async function processRepositoryIndexing(
     claimToken,
   };
 
-  const current = await prisma.repositoryIndex.findUnique({
-    where: { id: payload.indexId },
+  const current = await prisma.repositoryIndexGeneration.findUnique({
+    where: { id: payload.generationId },
   });
 
-  if (!current) {
-    logger.warn(logCtx, 'RepositoryIndex record not found; skipping job');
+  if (
+    !current ||
+    current.indexId !== payload.indexId ||
+    current.generation !== payload.generation
+  ) {
+    logger.warn(logCtx, 'RepositoryIndexGeneration record not found or mismatched; skipping job');
     return { status: 'skipped', reason: 'not_found' };
   }
 
+  if (current.retentionStatus !== 'RETAINED') {
+    logger.info(logCtx, 'RepositoryIndexGeneration is PURGING; skipping job');
+    return { status: 'skipped', reason: 'purging' };
+  }
+
   if (current.status === 'COMPLETED') {
-    logger.info(logCtx, 'RepositoryIndex already COMPLETED; skipping duplicate job');
+    logger.info(logCtx, 'RepositoryIndexGeneration already COMPLETED; skipping duplicate job');
     return { status: 'skipped', reason: 'already_completed' };
   }
 
   if (current.status === 'CANCELLED') {
-    logger.info(logCtx, 'RepositoryIndex is CANCELLED; skipping job');
+    logger.info(logCtx, 'RepositoryIndexGeneration is CANCELLED; skipping job');
     return { status: 'skipped', reason: 'cancelled' };
   }
 
-  if (current.generation !== payload.generation) {
-    logger.warn(
-      { ...logCtx, currentGeneration: current.generation },
-      'Stale indexing job generation; skipping',
-    );
-    return { status: 'skipped', reason: 'stale_generation' };
+  if (current.status === 'FAILED') {
+    logger.info(logCtx, 'RepositoryIndexGeneration is FAILED; skipping job');
+    return { status: 'skipped', reason: 'failed' };
   }
 
-  const claimed = await prisma.repositoryIndex.updateMany({
+  if (current.status === 'QUEUED' && current.queuedOutboxEventId !== payload.outboxEventId) {
+    logger.warn(
+      { ...logCtx, authorizedOutboxEventId: current.queuedOutboxEventId },
+      'Stale indexing outbox event; skipping superseded job',
+    );
+    return { status: 'skipped', reason: 'stale_outbox_event' };
+  }
+
+  const claimed = await prisma.repositoryIndexGeneration.updateMany({
     where: {
-      id: payload.indexId,
+      id: payload.generationId,
+      indexId: payload.indexId,
       generation: payload.generation,
-      OR: [
-        { status: 'QUEUED' },
-        {
-          status: 'RUNNING',
-          leaseExpiresAt: { lt: now },
-        },
-      ],
+      status: 'QUEUED',
+      retentionStatus: 'RETAINED',
+      queuedOutboxEventId: payload.outboxEventId,
     },
     data: {
       status: 'RUNNING',
       claimToken,
       leaseExpiresAt,
+      queuedOutboxEventId: null,
       attemptCount: { increment: 1 },
       startedAt: current.startedAt ?? now,
     },
   });
 
   if (claimed.count === 0) {
-    const latest = await prisma.repositoryIndex.findUnique({
-      where: { id: payload.indexId },
+    const latest = await prisma.repositoryIndexGeneration.findUnique({
+      where: { id: payload.generationId },
     });
 
-    if (latest && latest.status === 'RUNNING' && latest.generation === payload.generation) {
+    if (
+      latest &&
+      latest.status === 'RUNNING' &&
+      latest.generation === payload.generation &&
+      latest.leaseExpiresAt &&
+      latest.leaseExpiresAt >= now
+    ) {
       logger.warn(
         logCtx,
-        'RepositoryIndex is actively RUNNING under an unexpired lease; refusing silent completion',
+        'RepositoryIndexGeneration is actively RUNNING under an unexpired lease; refusing silent completion',
       );
-      throw new ActiveLeaseHeldError(payload.indexId);
+      throw new ActiveLeaseHeldError(payload.generationId);
     }
 
-    logger.info(logCtx, 'RepositoryIndex already claimed or transitioned; skipping');
+    if (
+      latest &&
+      latest.status === 'QUEUED' &&
+      latest.queuedOutboxEventId !== payload.outboxEventId
+    ) {
+      logger.info(logCtx, 'Stale indexing outbox event lost race to newer enqueue; skipping');
+      return { status: 'skipped', reason: 'stale_outbox_event' };
+    }
+
+    logger.info(logCtx, 'RepositoryIndexGeneration already claimed or transitioned; skipping');
     return { status: 'skipped', reason: 'concurrent_claim' };
   }
 
@@ -499,8 +546,7 @@ export async function processRepositoryIndexing(
       return;
     }
     inFlightRenewal = renewIndexLease(prisma, {
-      indexId: payload.indexId,
-      generation: payload.generation,
+      generationId: payload.generationId,
       claimToken,
       leaseMs,
     })
@@ -625,11 +671,10 @@ export async function processRepositoryIndexing(
     }
 
     if (current.effectiveVersionHash === null) {
-      const pinned = await prisma.repositoryIndex.updateMany({
+      const pinned = await prisma.repositoryIndexGeneration.updateMany({
         where: {
-          id: payload.indexId,
+          id: payload.generationId,
           status: 'RUNNING',
-          generation: payload.generation,
           claimToken,
         },
         data: {
@@ -790,11 +835,10 @@ export async function processRepositoryIndexing(
     ): Promise<void> => {
       const strideRange = getRootBatchStrideRange(rootIndex);
       await prisma.$transaction(async (tx) => {
-        const owned = await tx.repositoryIndex.updateMany({
+        const owned = await tx.repositoryIndexGeneration.updateMany({
           where: {
-            id: payload.indexId,
+            id: payload.generationId,
             status: 'RUNNING',
-            generation: payload.generation,
             claimToken,
           },
           data: { updatedAt: new Date() },
@@ -1111,11 +1155,10 @@ export async function processRepositoryIndexing(
 
       // Persist batch ledger and all child records atomically with generation fencing
       await prisma.$transaction(async (tx) => {
-        const owned = await tx.repositoryIndex.updateMany({
+        const owned = await tx.repositoryIndexGeneration.updateMany({
           where: {
-            id: payload.indexId,
+            id: payload.generationId,
             status: 'RUNNING',
-            generation: payload.generation,
             claimToken,
           },
           data: { updatedAt: new Date() },
@@ -1257,8 +1300,8 @@ export async function processRepositoryIndexing(
 
     // 5b. Project-scoped TypeScript Compiler API semantic enrichment (runs only after
     // all structural batches complete and structural symbols are durable in PostgreSQL).
-    const maxAttempts = job.opts?.attempts ?? 1;
-    const currentAttempt = (job.attemptsMade ?? 0) + 1;
+    const maxAttempts = config.maxExecutionAttempts;
+    const currentAttempt = current.attemptCount + 1;
     const hasRemainingAttempts = currentAttempt < maxAttempts;
 
     let semanticProjectUnits: SemanticStatusUnitResult[] = [];
@@ -1275,6 +1318,7 @@ export async function processRepositoryIndexing(
         prisma,
         logger,
         indexId: payload.indexId,
+        generationId: payload.generationId,
         generation: payload.generation,
         claimToken,
         bareRepoPath,
@@ -1309,11 +1353,18 @@ export async function processRepositoryIndexing(
     const durationMs = Math.max(0, Date.now() - startedMs);
 
     const summary = await prisma.$transaction(async (tx) => {
-      const owned = await tx.repositoryIndex.updateMany({
+      // Global lock order: 1. RepositoryIndex aggregate -> 2. RepositoryIndexGeneration
+      await tx.$queryRaw`
+        SELECT id
+        FROM repository_indexes
+        WHERE id = ${payload.indexId}
+        FOR UPDATE
+      `;
+
+      const owned = await tx.repositoryIndexGeneration.updateMany({
         where: {
-          id: payload.indexId,
+          id: payload.generationId,
           status: 'RUNNING',
-          generation: payload.generation,
           claimToken,
         },
         data: { updatedAt: new Date() },
@@ -1464,17 +1515,17 @@ export async function processRepositoryIndexing(
         enabled: config.enableCompilerEnrichment,
       });
 
-      const updated = await tx.repositoryIndex.updateMany({
+      const updated = await tx.repositoryIndexGeneration.updateMany({
         where: {
-          id: payload.indexId,
+          id: payload.generationId,
           status: 'RUNNING',
-          generation: payload.generation,
           claimToken,
         },
         data: {
           status: 'COMPLETED',
           claimToken: null,
           leaseExpiresAt: null,
+          queuedOutboxEventId: null,
           effectiveVersionHash: combinedEffectiveVersionHash,
           structuralVersionHash,
           semanticVersionHash,
@@ -1499,6 +1550,17 @@ export async function processRepositoryIndexing(
       if (updated.count !== 1) {
         throw new IndexFenceLostError();
       }
+
+      await tx.repositoryIndex.updateMany({
+        where: {
+          id: payload.indexId,
+          OR: [{ currentGeneration: null }, { currentGeneration: { lt: payload.generation } }],
+        },
+        data: {
+          currentGenerationIndexId: payload.indexId,
+          currentGeneration: payload.generation,
+        },
+      });
 
       return {
         eligibleFileCount: inventoryFiles.length,
@@ -1582,45 +1644,128 @@ export async function processRepositoryIndexing(
           (err instanceof SemanticOrchestrationError && err.retryable) ||
           (err instanceof GitExecutionError && err.retryable)));
 
-    const maxAttempts = job.opts?.attempts ?? 1;
-    const currentAttempt = (job.attemptsMade ?? 0) + 1;
+    const maxAttempts = config.maxExecutionAttempts;
+    const currentAttempt = current.attemptCount + 1;
     const isFinalAttempt =
       !isShutdown && (isCancelled || !isRetryable || currentAttempt >= maxAttempts);
 
     const nextStatus = isCancelled ? 'CANCELLED' : isFinalAttempt ? 'FAILED' : 'QUEUED';
 
-    await prisma.repositoryIndex.updateMany({
+    if (nextStatus === 'QUEUED') {
+      const nextOutboxEventId = randomUUID();
+      const requeued = await prisma.$transaction(async (tx) => {
+        const updated = await tx.repositoryIndexGeneration.updateMany({
+          where: {
+            id: payload.generationId,
+            status: 'RUNNING',
+            claimToken,
+          },
+          data: {
+            status: 'QUEUED',
+            claimToken: null,
+            leaseExpiresAt: null,
+            queuedOutboxEventId: nextOutboxEventId,
+            durationMs: Math.max(0, Date.now() - startedMs),
+            errorCode,
+            errorMessage: message,
+          },
+        });
+        if (updated.count !== 1) {
+          return false;
+        }
+        await tx.outboxEvent.create({
+          data: {
+            id: nextOutboxEventId,
+            eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
+            aggregateType: 'RepositoryIndexGeneration',
+            aggregateId: payload.generationId,
+            payload: OutboxIndexingRequestedPayloadSchema.parse({
+              schemaVersion: 'v1',
+              indexId: payload.indexId,
+              generationId: payload.generationId,
+              repositoryId: payload.repositoryId,
+              revisionId: payload.revisionId,
+              commitSha: payload.commitSha,
+              inventoryId: payload.inventoryId,
+              generation: payload.generation,
+              analyzerVersion: payload.analyzerVersion,
+            }),
+          },
+        });
+        return true;
+      });
+
+      if (!requeued) {
+        logger.warn(logCtx, 'Indexing ownership lost before retry requeue; exiting cleanly');
+        return { status: 'skipped', reason: 'lease_lost' };
+      }
+
+      logger.error(
+        {
+          ...logCtx,
+          errorCode,
+          nextStatus,
+          currentAttempt,
+          maxAttempts,
+          isShutdown,
+          isCancelled,
+          isFinalAttempt,
+          nextOutboxEventId,
+          err: message,
+        },
+        isShutdown
+          ? 'Repository indexing interrupted by graceful shutdown; returned to QUEUED for outbox retry'
+          : 'Repository indexing failed transiently; returned to QUEUED for outbox retry',
+      );
+
+      return {
+        status: 'requeued',
+        reason: isShutdown ? 'shutdown' : errorCode,
+        nextOutboxEventId,
+      };
+    }
+
+    const terminalUpdated = await prisma.repositoryIndexGeneration.updateMany({
       where: {
-        id: payload.indexId,
+        id: payload.generationId,
         status: 'RUNNING',
-        generation: payload.generation,
         claimToken,
       },
       data: {
         status: nextStatus,
         claimToken: null,
         leaseExpiresAt: null,
+        queuedOutboxEventId: null,
         durationMs: Math.max(0, Date.now() - startedMs),
         errorCode,
         errorMessage: message,
+        completedAt: new Date(),
       },
     });
 
-    if (isFinalAttempt) {
-      await cleanupGenerationChildRows(prisma, {
+    if (terminalUpdated.count === 1 && isFinalAttempt) {
+      await markGenerationForPurge(prisma, {
         indexId: payload.indexId,
         generation: payload.generation,
-        batchSize: config.cleanupBatchSize,
-        verifyParentEligibility: true,
-      }).catch((cleanupErr) => {
-        logger.warn(
-          {
-            ...logCtx,
-            err: cleanupErr instanceof Error ? cleanupErr.message : 'Unknown cleanup error',
-          },
-          'Terminal failure cleanup deferred; durable cleanup sweeper will retry automatically',
-        );
-      });
+      })
+        .then((marked) => {
+          if (marked !== 'marked' && marked !== 'already_purging') return;
+          return cleanupGenerationChildRows(prisma, {
+            indexId: payload.indexId,
+            generation: payload.generation,
+            batchSize: config.cleanupBatchSize,
+            verifyParentEligibility: true,
+          });
+        })
+        .catch((cleanupErr) => {
+          logger.warn(
+            {
+              ...logCtx,
+              err: cleanupErr instanceof Error ? cleanupErr.message : 'Unknown cleanup error',
+            },
+            'Terminal failure cleanup deferred; durable cleanup sweeper will retry automatically',
+          );
+        });
     }
 
     logger.error(
@@ -1635,13 +1780,7 @@ export async function processRepositoryIndexing(
         isFinalAttempt,
         err: message,
       },
-      isShutdown
-        ? 'Repository indexing interrupted by graceful shutdown; returned to QUEUED for retry'
-        : isCancelled
-          ? 'Repository indexing cancelled'
-          : isFinalAttempt
-            ? 'Repository indexing failed terminally'
-            : 'Repository indexing failed transiently; returned to QUEUED for BullMQ retry',
+      isCancelled ? 'Repository indexing cancelled' : 'Repository indexing failed terminally',
     );
 
     if (isFinalAttempt && !(err instanceof UnrecoverableError)) {

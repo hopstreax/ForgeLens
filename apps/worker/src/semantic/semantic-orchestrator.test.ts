@@ -28,6 +28,7 @@ import { SemanticSubprocessError } from './subprocess-runner.js';
 
 const logger = createLogger({ service: 'semantic-orch-test', level: 'silent', env: 'test' });
 const INDEX_ID = '11111111-1111-4111-8111-111111111111';
+const GEN_ID = '66666666-6666-4666-8666-666666666666';
 const INV_ID = '22222222-2222-4222-8222-222222222222';
 const REV_ID = '33333333-3333-4333-8333-333333333333';
 const REPO_ID = '44444444-4444-4444-8444-444444444444';
@@ -49,12 +50,13 @@ const STRUCTURAL_VERSION_INFO: AnalyzerVersionInfo = {
   effectiveVersionHash: STRUCTURAL_HASH,
 };
 
-function makeJob(attempts = 3, attemptsMade = 0): Job {
+function makeJob(attempts = 1, attemptsMade = 0): Job {
   return {
-    id: buildIndexingJobId(INDEX_ID, 1),
+    id: buildIndexingJobId(GEN_ID, EVENT_ID),
     data: {
       schemaVersion: 'v1',
       indexId: INDEX_ID,
+      generationId: GEN_ID,
       inventoryId: INV_ID,
       revisionId: REV_ID,
       repositoryId: REPO_ID,
@@ -141,6 +143,7 @@ interface FakeState {
 
 function makeFakePrisma(state: FakeState): PrismaClient {
   const tx = {
+    $queryRaw: vi.fn(async () => []),
     repositoryIndex: {
       updateMany: vi.fn(
         async ({
@@ -151,6 +154,23 @@ function makeFakePrisma(state: FakeState): PrismaClient {
           data: Record<string, unknown>;
         }) => {
           if (where['id'] && where['id'] !== state.indexRow.id) return { count: 0 };
+          Object.assign(state.indexRow, data);
+          return { count: 1 };
+        },
+      ),
+    },
+    repositoryIndexGeneration: {
+      updateMany: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: Record<string, unknown>;
+          data: Record<string, unknown>;
+        }) => {
+          if (where['id'] && where['id'] !== GEN_ID && where['id'] !== state.indexRow.id)
+            return { count: 0 };
+          if (where['indexId'] && where['indexId'] !== state.indexRow.id) return { count: 0 };
           if (
             where['generation'] !== undefined &&
             where['generation'] !== state.indexRow.generation
@@ -174,6 +194,9 @@ function makeFakePrisma(state: FakeState): PrismaClient {
           return { count: 1 };
         },
       ),
+    },
+    outboxEvent: {
+      create: vi.fn(async ({ data }: { data: unknown }) => data),
     },
     repositoryIndexBatch: {
       findUnique: vi.fn(
@@ -302,8 +325,25 @@ function makeFakePrisma(state: FakeState): PrismaClient {
 
   return {
     repositoryIndex: {
-      findUnique: vi.fn(async () => ({ ...state.indexRow })),
+      findUnique: vi.fn(async () => ({
+        id: state.indexRow.id,
+        revisionId: state.indexRow.revisionId,
+        analyzerVersion: state.indexRow.analyzerVersion,
+        generationCounter: state.indexRow.generation,
+        currentGenerationIndexId: state.indexRow.status === 'COMPLETED' ? state.indexRow.id : null,
+        currentGeneration: state.indexRow.status === 'COMPLETED' ? state.indexRow.generation : null,
+      })),
       updateMany: tx.repositoryIndex.updateMany,
+    },
+    repositoryIndexGeneration: {
+      findUnique: vi.fn(async () => ({
+        ...state.indexRow,
+        id: GEN_ID,
+        indexId: state.indexRow.id,
+        retentionStatus: 'RETAINED',
+        queuedOutboxEventId: EVENT_ID,
+      })),
+      updateMany: tx.repositoryIndexGeneration.updateMany,
     },
     repositoryInventory: {
       findUnique: vi.fn(async () => ({ id: INV_ID, status: 'COMPLETED', generation: 1 })),
@@ -689,6 +729,7 @@ describe('Stage 2.2E semantic worker integration & orchestration', () => {
       prisma: makeFakePrisma(state),
       logger,
       indexId: INDEX_ID,
+      generationId: GEN_ID,
       generation: 1,
       claimToken: 'claim-1',
       bareRepoPath: './tmp',
@@ -718,6 +759,7 @@ describe('Stage 2.2E semantic worker integration & orchestration', () => {
         prisma: makeFakePrisma(state),
         logger,
         indexId: INDEX_ID,
+        generationId: GEN_ID,
         generation: 1,
         claimToken: 'claim-1',
         bareRepoPath: './tmp',
@@ -785,11 +827,19 @@ describe('Stage 2.2E semantic worker integration & orchestration', () => {
       throw new SemanticSubprocessError('SEMANTIC_TIMEOUT', 'timed out', true);
     });
 
-    // Attempt 1 of 3 -> must throw retryable SEMANTIC_TIMEOUT and re-queue
+    // Attempt 1 of 3 -> transitions RUNNING -> QUEUED and schedules outbox retry
     const state1 = makeState();
-    await expect(
-      processRepositoryIndexing(makeJob(3, 0), makeFakePrisma(state1), logger, {
-        config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true, maxLocalRetries: 0 },
+    const attempt1Outcome = await processRepositoryIndexing(
+      makeJob(1, 0),
+      makeFakePrisma(state1),
+      logger,
+      {
+        config: {
+          snapshotStorageDir: './tmp',
+          enableCompilerEnrichment: true,
+          maxLocalRetries: 0,
+          maxExecutionAttempts: 3,
+        },
         deps: {
           getSemanticVersion: () => semInfo,
           analyzerClient: {
@@ -815,18 +865,25 @@ describe('Stage 2.2E semantic worker integration & orchestration', () => {
             { objectSha: SHA_1, sizeBytes: 20, content: 'export const a=1;\n' },
           ],
         },
-      }),
-    ).rejects.toMatchObject({ code: 'SEMANTIC_TIMEOUT' });
+      },
+    );
+    expect(attempt1Outcome).toMatchObject({ status: 'requeued', reason: 'SEMANTIC_TIMEOUT' });
     expect(state1.indexRow.status).toBe('QUEUED');
 
     // Final attempt (3 of 3) -> degrades semantic project while preserving structural COMPLETED
     const stateFinal = makeState();
+    stateFinal.indexRow.attemptCount = 2;
     const finalOutcome = await processRepositoryIndexing(
-      makeJob(3, 2),
+      makeJob(1, 0),
       makeFakePrisma(stateFinal),
       logger,
       {
-        config: { snapshotStorageDir: './tmp', enableCompilerEnrichment: true, maxLocalRetries: 0 },
+        config: {
+          snapshotStorageDir: './tmp',
+          enableCompilerEnrichment: true,
+          maxLocalRetries: 0,
+          maxExecutionAttempts: 3,
+        },
         deps: {
           getSemanticVersion: () => semInfo,
           analyzerClient: {
@@ -1130,6 +1187,7 @@ describe('Stage 2.2E semantic worker integration & orchestration', () => {
       prisma: makeFakePrisma(state),
       logger,
       indexId: INDEX_ID,
+      generationId: GEN_ID,
       generation: 1,
       claimToken: 'claim-1',
       bareRepoPath: './tmp',

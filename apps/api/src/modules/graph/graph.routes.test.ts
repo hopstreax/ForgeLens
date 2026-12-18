@@ -19,8 +19,21 @@ function createMockGraphPrisma(indexStatus: string = 'COMPLETED'): PrismaClient 
         id: '33333333-3333-4333-8333-333333333333',
         revisionId: REV_ID,
         analyzerVersion: '0.1.0',
-        status: indexStatus,
+        generationCounter: 1,
+        currentGenerationIndexId:
+          indexStatus === 'COMPLETED' ? '33333333-3333-4333-8333-333333333333' : null,
+        currentGeneration: indexStatus === 'COMPLETED' ? 1 : null,
+      }),
+    },
+    repositoryIndexGeneration: {
+      findUnique: async () => ({
+        id: '44444444-4444-4444-8444-444444444444',
+        indexId: '33333333-3333-4333-8333-333333333333',
+        revisionId: REV_ID,
+        inventoryId: '55555555-5555-4555-8555-555555555555',
         generation: 1,
+        status: indexStatus,
+        retentionStatus: 'RETAINED',
         effectiveVersionHash: 'b'.repeat(64),
         structuralVersionHash: 'c'.repeat(64),
         semanticVersionHash: 'd'.repeat(64),
@@ -35,6 +48,33 @@ function createMockGraphPrisma(indexStatus: string = 'COMPLETED'): PrismaClient 
         semanticFailedProjectCount: 0,
         completedAt: new Date('2026-12-17T00:00:00Z'),
       }),
+      findFirst: async ({ where }: { where?: { status?: string } }) => {
+        if (where?.status && where.status !== indexStatus) {
+          return null;
+        }
+        return {
+          id: '44444444-4444-4444-8444-444444444444',
+          indexId: '33333333-3333-4333-8333-333333333333',
+          revisionId: REV_ID,
+          inventoryId: '55555555-5555-4555-8555-555555555555',
+          generation: 1,
+          status: indexStatus,
+          retentionStatus: 'RETAINED',
+          effectiveVersionHash: 'b'.repeat(64),
+          structuralVersionHash: 'c'.repeat(64),
+          semanticVersionHash: 'd'.repeat(64),
+          semanticStatus: 'SKIPPED',
+          semanticFailureReason: null,
+          eligibleFileCount: 0,
+          indexedFileCount: 0,
+          symbolCount: 0,
+          edgeCount: 0,
+          symbolEdgeCount: 0,
+          semanticProjectCount: 0,
+          semanticFailedProjectCount: 0,
+          completedAt: new Date('2026-12-17T00:00:00Z'),
+        };
+      },
     },
     repositorySymbol: {
       findMany: async () => [],

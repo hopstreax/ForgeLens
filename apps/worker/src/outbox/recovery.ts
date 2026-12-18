@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   assertIngestionTransition,
   INDEXING_CONTRACT_VERSION,
@@ -192,19 +193,24 @@ export async function recoverExpiredInventories(
 
 export interface RecoveredIndexRow {
   id: string;
+  generationId: string;
   inventoryId: string;
   revisionId: string;
   repositoryId: string;
   commitSha: string;
   analyzerVersion: string;
   generation: number;
+  supersededGeneration: number;
 }
 
 /**
- * Atomically recovers expired RUNNING repository indexes using FOR UPDATE SKIP LOCKED:
- * 1. Transitions expired RUNNING -> QUEUED, clears claimToken/leaseExpiresAt,
- *    and increments generation so stale workers cannot mutate or finalize.
- * 2. Inserts a new OutboxEvent in the same transaction for durable re-dispatch.
+ * Atomically recovers expired RUNNING repository index generations in strict global lock order:
+ * 1. Lock parent RepositoryIndex aggregate row (FOR UPDATE SKIP LOCKED).
+ * 2. Lock expired RUNNING RepositoryIndexGeneration row (FOR UPDATE) and transition it -> FAILED
+ *    (`WORKER_LEASE_EXPIRED`, clearing claimToken/leaseExpiresAt).
+ * 3. Increment RepositoryIndex.generation_counter and insert a replacement QUEUED generation
+ *    with a fresh authorized `queuedOutboxEventId`.
+ * 4. Insert the matching OutboxEvent in the same transaction.
  */
 export async function recoverExpiredIndexes(
   prisma: PrismaClient,
@@ -214,74 +220,157 @@ export async function recoverExpiredIndexes(
   const batchSize = options.batchSize ?? 10;
 
   const recovered = await prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<RecoveredIndexRow[]>`
-      UPDATE repository_indexes ri
-      SET
-        status = 'QUEUED',
-        claim_token = NULL,
-        lease_expires_at = NULL,
-        generation = ri.generation + 1,
-        error_code = 'WORKER_LEASE_EXPIRED',
-        error_message = 'Indexing worker lease expired before completion; recovered for re-execution',
-        updated_at = NOW()
-      FROM repository_revisions rr
-      WHERE ri.id IN (
-        SELECT id
-        FROM repository_indexes
-        WHERE status = 'RUNNING'
-          AND lease_expires_at IS NOT NULL
-          AND lease_expires_at < NOW()
-        ORDER BY lease_expires_at ASC
-        LIMIT ${batchSize}
-        FOR UPDATE SKIP LOCKED
-      )
-      AND rr.id = ri.revision_id
-      RETURNING
-        ri.id,
-        ri.inventory_id AS "inventoryId",
+    const lockedAggregates = await tx.$queryRaw<
+      Array<{
+        indexId: string;
+        generationCounter: number;
+        revisionId: string;
+        repositoryId: string;
+        commitSha: string;
+        analyzerVersion: string;
+      }>
+    >`
+      SELECT
+        ri.id AS "indexId",
+        ri.generation_counter AS "generationCounter",
         ri.revision_id AS "revisionId",
         rr.repository_id AS "repositoryId",
         rr.commit_sha AS "commitSha",
-        ri.analyzer_version AS "analyzerVersion",
-        ri.generation
+        ri.analyzer_version AS "analyzerVersion"
+      FROM repository_indexes ri
+      INNER JOIN repository_revisions rr ON rr.id = ri.revision_id
+      WHERE ri.id IN (
+        SELECT sub.id
+        FROM repository_indexes sub
+        WHERE EXISTS (
+          SELECT 1
+          FROM repository_index_generations rig
+          WHERE rig.index_id = sub.id
+            AND rig.status = 'RUNNING'
+            AND rig.lease_expires_at IS NOT NULL
+            AND rig.lease_expires_at < NOW()
+        )
+        ORDER BY sub.id ASC
+        LIMIT ${batchSize}
+        FOR UPDATE OF sub SKIP LOCKED
+      )
     `;
 
-    for (const row of rows) {
+    const results: RecoveredIndexRow[] = [];
+
+    for (const agg of lockedAggregates) {
+      const expiredRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          generation: number;
+          inventoryId: string;
+          eligibleFileCount: number;
+        }>
+      >`
+        SELECT
+          id,
+          generation,
+          inventory_id AS "inventoryId",
+          eligible_file_count AS "eligibleFileCount"
+        FROM repository_index_generations
+        WHERE index_id = ${agg.indexId}
+          AND status = 'RUNNING'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at < NOW()
+        ORDER BY generation ASC
+        LIMIT 1
+        FOR UPDATE
+      `;
+      const expired = expiredRows[0];
+      if (!expired) {
+        continue;
+      }
+
+      await tx.$executeRaw`
+        UPDATE repository_index_generations
+        SET
+          status = 'FAILED',
+          claim_token = NULL,
+          lease_expires_at = NULL,
+          error_code = 'WORKER_LEASE_EXPIRED',
+          error_message = 'Indexing worker lease expired before completion; superseded by recovery generation',
+          updated_at = NOW()
+        WHERE id = ${expired.id}
+          AND status = 'RUNNING'
+      `;
+
+      const nextGen = agg.generationCounter + 1;
+      await tx.repositoryIndex.update({
+        where: { id: agg.indexId },
+        data: { generationCounter: nextGen },
+      });
+
+      const evtId = randomUUID();
+      const createdGen = await tx.repositoryIndexGeneration.create({
+        data: {
+          indexId: agg.indexId,
+          generation: nextGen,
+          inventoryId: expired.inventoryId,
+          revisionId: agg.revisionId,
+          status: 'QUEUED',
+          retentionStatus: 'RETAINED',
+          queuedOutboxEventId: evtId,
+          supersededFromGeneration: expired.generation,
+          eligibleFileCount: expired.eligibleFileCount,
+        },
+      });
+
       const payload = OutboxIndexingRequestedPayloadSchema.parse({
         schemaVersion: INDEXING_CONTRACT_VERSION,
-        indexId: row.id,
-        inventoryId: row.inventoryId,
-        revisionId: row.revisionId,
-        repositoryId: row.repositoryId,
-        commitSha: row.commitSha,
-        analyzerVersion: row.analyzerVersion,
-        generation: row.generation,
+        indexId: agg.indexId,
+        generationId: createdGen.id,
+        inventoryId: expired.inventoryId,
+        revisionId: agg.revisionId,
+        repositoryId: agg.repositoryId,
+        commitSha: agg.commitSha,
+        analyzerVersion: agg.analyzerVersion,
+        generation: nextGen,
       });
 
       await tx.outboxEvent.create({
         data: {
+          id: evtId,
           eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
           aggregateType: 'RepositoryIndex',
-          aggregateId: row.id,
+          aggregateId: agg.indexId,
           payload,
           status: 'PENDING',
         },
       });
+
+      results.push({
+        id: agg.indexId,
+        generationId: createdGen.id,
+        inventoryId: expired.inventoryId,
+        revisionId: agg.revisionId,
+        repositoryId: agg.repositoryId,
+        commitSha: agg.commitSha,
+        analyzerVersion: agg.analyzerVersion,
+        generation: nextGen,
+        supersededGeneration: expired.generation,
+      });
     }
 
-    return rows;
+    return results;
   });
 
   for (const row of recovered) {
     logger.warn(
       {
         indexId: row.id,
+        generationId: row.generationId,
         inventoryId: row.inventoryId,
         revisionId: row.revisionId,
         repositoryId: row.repositoryId,
         generation: row.generation,
+        supersededGeneration: row.supersededGeneration,
       },
-      'Recovered expired RUNNING index and queued outbox re-dispatch',
+      'Recovered expired RUNNING generation and queued replacement generation',
     );
   }
 

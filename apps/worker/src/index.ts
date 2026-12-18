@@ -103,6 +103,7 @@ async function main(): Promise<void> {
       leaseMs: env.WORKER_LEASE_MS,
       cleanupBatchSize: env.INDEXING_CLEANUP_BATCH_SIZE,
       maxLocalRetries: 2,
+      maxExecutionAttempts: 3,
       retryBackoffBaseMs: 250,
     },
     analyzerClient,

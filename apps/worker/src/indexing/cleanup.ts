@@ -9,47 +9,154 @@ export interface CleanupResult {
   fileOutcomesDeleted: number;
   symbolsDeleted: number;
   batchesDeleted: number;
+  generationDeleted: boolean;
 }
 
+export type DownstreamReferenceCheckFn = (
+  tx: PrismaClient,
+  indexId: string,
+  generation: number,
+) => Promise<boolean>;
+
 /**
- * Revalidates parent index state/generation inside a transaction with row locking
- * (`FOR SHARE` so a concurrent retry/completion cannot advance the generation mid-check,
- * while multiple readers stay safe). Returns whether `(indexId, generation)` is eligible
- * for deletion:
- * - true if `generation !== parent.generation` (stale generation), OR
- * - true if `parent.status IN ('FAILED', 'CANCELLED')` (terminal non-visible run).
- * Never returns true for an active (`QUEUED`/`RUNNING`/`PENDING`) or `COMPLETED` current generation.
+ * Revalidates under `FOR SHARE` on `repository_index_generations` that `(indexId, generation)`
+ * is in `retention_status = 'PURGING'` and terminal before deleting child rows.
  */
-async function isGenerationEligibleForCleanup(
+async function isGenerationEligibleForChildCleanup(
   prisma: PrismaClient,
   indexId: string,
   generation: number,
+  forDelete = false,
 ): Promise<boolean> {
-  const rows = await prisma.$queryRaw<Array<{ status: string; generation: number }>>`
-    SELECT status::text AS status, generation
-    FROM repository_indexes
-    WHERE id = ${indexId}
-    FOR SHARE
-  `;
-  const parent = rows[0];
-  if (!parent) {
+  const rows = forDelete
+    ? await prisma.$queryRaw<Array<{ status: string; retentionStatus: string }>>`
+        SELECT status::text AS status, retention_status::text AS "retentionStatus"
+        FROM repository_index_generations
+        WHERE index_id = ${indexId}
+          AND generation = ${generation}
+        FOR UPDATE SKIP LOCKED
+      `
+    : await prisma.$queryRaw<Array<{ status: string; retentionStatus: string }>>`
+        SELECT status::text AS status, retention_status::text AS "retentionStatus"
+        FROM repository_index_generations
+        WHERE index_id = ${indexId}
+          AND generation = ${generation}
+        FOR SHARE
+      `;
+  const row = rows[0];
+  if (!row) {
     return false;
   }
-  if (parent.generation !== generation) {
-    return true;
-  }
-  return parent.status === 'FAILED' || parent.status === 'CANCELLED';
+  return (
+    row.retentionStatus === 'PURGING' &&
+    (row.status === 'COMPLETED' || row.status === 'FAILED' || row.status === 'CANCELLED')
+  );
 }
 
 /**
- * Deletes child rows for one `(indexId, generation)` in bounded, dependency-safe batches.
- * Symbols are deleted leaves-first so the composite self-referential FK
- * `(index_id, generation, parent_symbol_id) -> (index_id, generation, symbol_id)`
- * with ON DELETE NO ACTION is always satisfied.
- *
- * When `verifyParentEligibility` is true (default for the durable sweeper), each bounded
- * delete batch revalidates the parent row under `FOR SHARE` inside a transaction so a
- * concurrent retry advancing `generation` can never have its active rows deleted.
+ * Marks a terminal generation `RETAINED -> PURGING` under strict global lock order:
+ * 1. Lock `repository_indexes` aggregate (`FOR UPDATE`).
+ * 2. Lock `repository_index_generations` candidate (`FOR UPDATE SKIP LOCKED`).
+ * 3. Execute a separate subsequent `READ COMMITTED` check for downstream investigation references.
+ * 4. If `current_generation` points to the candidate, atomically repoint it to the highest
+ *    remaining `COMPLETED` + `RETAINED` generation (or NULL if none remains).
+ * 5. Transition `RETAINED -> PURGING` with `purge_started_at = NOW()` and commit.
+ */
+export async function markGenerationForPurge(
+  prisma: PrismaClient,
+  input: {
+    indexId: string;
+    generation: number;
+    hasDownstreamReferences?: DownstreamReferenceCheckFn;
+  },
+): Promise<'marked' | 'already_purging' | 'blocked_by_reference' | 'not_eligible'> {
+  return prisma.$transaction(async (tx) => {
+    const aggRows = await tx.$queryRaw<Array<{ id: string; currentGeneration: number | null }>>`
+      SELECT id, current_generation AS "currentGeneration"
+      FROM repository_indexes
+      WHERE id = ${input.indexId}
+      FOR UPDATE
+    `;
+    const agg = aggRows[0];
+    if (!agg) {
+      return 'not_eligible';
+    }
+
+    const genRows = await tx.$queryRaw<
+      Array<{ id: string; status: string; retentionStatus: string }>
+    >`
+      SELECT id, status::text AS status, retention_status::text AS "retentionStatus"
+      FROM repository_index_generations
+      WHERE index_id = ${input.indexId}
+        AND generation = ${input.generation}
+      FOR UPDATE SKIP LOCKED
+    `;
+    const gen = genRows[0];
+    if (!gen) {
+      return 'not_eligible';
+    }
+
+    if (gen.retentionStatus === 'PURGING') {
+      return 'already_purging';
+    }
+
+    if (gen.status !== 'COMPLETED' && gen.status !== 'FAILED' && gen.status !== 'CANCELLED') {
+      return 'not_eligible';
+    }
+
+    // Separate subsequent SQL statement under READ COMMITTED to observe any newly committed
+    // investigation references that were waiting/committed prior to our generation lock.
+    if (input.hasDownstreamReferences) {
+      const referenced = await input.hasDownstreamReferences(
+        tx as unknown as PrismaClient,
+        input.indexId,
+        input.generation,
+      );
+      if (referenced) {
+        return 'blocked_by_reference';
+      }
+    }
+
+    if (agg.currentGeneration === input.generation) {
+      const replacementRows = await tx.$queryRaw<Array<{ generation: number }>>`
+        SELECT generation
+        FROM repository_index_generations
+        WHERE index_id = ${input.indexId}
+          AND generation <> ${input.generation}
+          AND status = 'COMPLETED'
+          AND retention_status = 'RETAINED'
+        ORDER BY generation DESC
+        LIMIT 1
+      `;
+      const nextCurrent = replacementRows[0]?.generation ?? null;
+      await tx.$executeRaw`
+        UPDATE repository_indexes
+        SET
+          current_generation_index_id = ${nextCurrent === null ? null : input.indexId},
+          current_generation = ${nextCurrent},
+          updated_at = NOW()
+        WHERE id = ${input.indexId}
+      `;
+    }
+
+    const updated = await tx.$executeRaw`
+      UPDATE repository_index_generations
+      SET
+        retention_status = 'PURGING',
+        purge_started_at = COALESCE(purge_started_at, NOW()),
+        updated_at = NOW()
+      WHERE id = ${gen.id}
+        AND retention_status = 'RETAINED'
+    `;
+
+    return Number(updated) === 1 ? 'marked' : 'not_eligible';
+  });
+}
+
+/**
+ * Deletes child rows for one `(indexId, generation)` in bounded, dependency-safe batches,
+ * then deletes the `PURGING` `repository_index_generations` row once all child tables are empty.
+ * Symbols are deleted leaves-first so the composite self-referential FK is always satisfied.
  */
 export async function cleanupGenerationChildRows(
   prisma: PrismaClient,
@@ -58,11 +165,13 @@ export async function cleanupGenerationChildRows(
     generation: number;
     batchSize?: number;
     verifyParentEligibility?: boolean;
+    deleteGenerationRecord?: boolean;
   },
 ): Promise<CleanupResult> {
   const { indexId, generation } = options;
   const batchSize = Math.max(10, options.batchSize ?? 500);
   const verify = options.verifyParentEligibility ?? false;
+  const deleteGenerationRecord = options.deleteGenerationRecord ?? false;
 
   const result: CleanupResult = {
     diagnosticsDeleted: 0,
@@ -72,19 +181,22 @@ export async function cleanupGenerationChildRows(
     fileOutcomesDeleted: 0,
     symbolsDeleted: 0,
     batchesDeleted: 0,
+    generationDeleted: false,
   };
 
   const runBoundedDelete = async (
     deleteFn: (client: PrismaClient) => Promise<number>,
+    forDelete = false,
   ): Promise<number> => {
     if (!verify) {
       return deleteFn(prisma);
     }
     return prisma.$transaction(async (tx) => {
-      const eligible = await isGenerationEligibleForCleanup(
+      const eligible = await isGenerationEligibleForChildCleanup(
         tx as unknown as PrismaClient,
         indexId,
         generation,
+        forDelete,
       );
       if (!eligible) {
         return 0;
@@ -221,6 +333,20 @@ export async function cleanupGenerationChildRows(
     if (deleted < batchSize) break;
   }
 
+  // 8. Final generation row deletion (protected by ON DELETE RESTRICT on all 7 child tables + investigations)
+  if (deleteGenerationRecord) {
+    const deletedGen = await runBoundedDelete(async (client) => {
+      const n = await client.$executeRaw`
+        DELETE FROM repository_index_generations
+        WHERE index_id = ${indexId}
+          AND generation = ${generation}
+          AND retention_status = 'PURGING'
+      `;
+      return Number(n);
+    }, true);
+    result.generationDeleted = deletedGen === 1;
+  }
+
   return result;
 }
 
@@ -231,52 +357,58 @@ export interface SweptIndexGeneration {
 }
 
 /**
- * Durable PostgreSQL-backed cleanup sweeper for orphaned indexing child records:
- * 1. Discovers any `(index_id, generation)` whose generation differs from the parent's
- *    current `generation` (stale generation after COMPLETED or recovery), OR
- * 2. Whose parent is in a terminal `FAILED` or `CANCELLED` status.
- * Revalidates parent eligibility under `FOR SHARE` before every bounded delete batch so
- * concurrent sweepers and concurrent retries advancing `generation` are strictly safe.
+ * Durable PostgreSQL-backed cleanup sweeper for terminal/superseded generations:
+ * 1. Discovers any `PURGING` generation, OR any terminal `FAILED`/`CANCELLED` generation,
+ *    OR any superseded `COMPLETED` generation (`generation <> current_generation`).
+ * 2. Transitions `RETAINED -> PURGING` under strict aggregate-then-generation locking.
+ * 3. Deletes all 7 child tables in FK-safe order and removes the `PURGING` generation row.
  */
 export async function sweepStaleIndexGenerations(
   prisma: PrismaClient,
   logger: Logger,
-  options: { maxTargets?: number; batchSize?: number } = {},
+  options: {
+    maxTargets?: number;
+    batchSize?: number;
+    hasDownstreamReferences?: DownstreamReferenceCheckFn;
+  } = {},
 ): Promise<SweptIndexGeneration[]> {
   const maxTargets = Math.max(1, options.maxTargets ?? 10);
   const batchSize = Math.max(10, options.batchSize ?? 500);
 
   const targets = await prisma.$queryRaw<Array<{ indexId: string; generation: number }>>`
-    SELECT DISTINCT c.index_id AS "indexId", c.generation
-    FROM (
-      SELECT index_id, generation FROM repository_index_batches
-      UNION
-      SELECT index_id, generation FROM repository_semantic_projects
-      UNION
-      SELECT index_id, generation FROM repository_index_file_outcomes
-      UNION
-      SELECT index_id, generation FROM repository_symbols
-      UNION
-      SELECT index_id, generation FROM repository_symbol_edges
-      UNION
-      SELECT index_id, generation FROM repository_module_edges
-      UNION
-      SELECT index_id, generation FROM repository_index_diagnostics
-    ) c
-    INNER JOIN repository_indexes ri ON ri.id = c.index_id
-    WHERE c.generation <> ri.generation
-       OR ri.status IN ('FAILED', 'CANCELLED')
-    ORDER BY c.index_id ASC, c.generation ASC
+    SELECT rig.index_id AS "indexId", rig.generation
+    FROM repository_index_generations rig
+    INNER JOIN repository_indexes ri ON ri.id = rig.index_id
+    WHERE rig.retention_status = 'PURGING'
+       OR rig.status IN ('FAILED', 'CANCELLED')
+       OR (
+         rig.status = 'COMPLETED'
+         AND ri.current_generation IS NOT NULL
+         AND rig.generation <> ri.current_generation
+       )
+    ORDER BY rig.index_id ASC, rig.generation ASC
     LIMIT ${maxTargets}
   `;
 
   const swept: SweptIndexGeneration[] = [];
   for (const target of targets) {
+    const markStatus = await markGenerationForPurge(prisma, {
+      indexId: target.indexId,
+      generation: target.generation,
+      ...(options.hasDownstreamReferences
+        ? { hasDownstreamReferences: options.hasDownstreamReferences }
+        : {}),
+    });
+    if (markStatus !== 'marked' && markStatus !== 'already_purging') {
+      continue;
+    }
+
     const result = await cleanupGenerationChildRows(prisma, {
       indexId: target.indexId,
       generation: target.generation,
       batchSize,
       verifyParentEligibility: true,
+      deleteGenerationRecord: true,
     });
     const totalDeleted =
       result.diagnosticsDeleted +
@@ -285,7 +417,8 @@ export async function sweepStaleIndexGenerations(
       result.edgesDeleted +
       result.fileOutcomesDeleted +
       result.symbolsDeleted +
-      result.batchesDeleted;
+      result.batchesDeleted +
+      (result.generationDeleted ? 1 : 0);
     if (totalDeleted > 0) {
       logger.info(
         { indexId: target.indexId, generation: target.generation, ...result },
@@ -299,39 +432,50 @@ export async function sweepStaleIndexGenerations(
 }
 
 /**
- * Finds and removes stale generations for an index (everything except `keepGeneration`).
+ * Finds and removes stale terminal generations for an index (everything except `keepGeneration`).
  * Safe and idempotent to run asynchronously or on retry.
  */
 export async function cleanupOldGenerations(
   prisma: PrismaClient,
   logger: Logger,
-  options: { indexId: string; keepGeneration: number; batchSize?: number },
+  options: {
+    indexId: string;
+    keepGeneration: number;
+    batchSize?: number;
+    hasDownstreamReferences?: DownstreamReferenceCheckFn;
+  },
 ): Promise<{ cleanedGenerations: number[] }> {
   const rows = await prisma.$queryRaw<Array<{ generation: number }>>`
-    SELECT DISTINCT generation FROM (
-      SELECT generation FROM repository_index_batches WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-      UNION
-      SELECT generation FROM repository_semantic_projects WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-      UNION
-      SELECT generation FROM repository_index_file_outcomes WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-      UNION
-      SELECT generation FROM repository_symbols WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-      UNION
-      SELECT generation FROM repository_symbol_edges WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-      UNION
-      SELECT generation FROM repository_module_edges WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-      UNION
-      SELECT generation FROM repository_index_diagnostics WHERE index_id = ${options.indexId} AND generation <> ${options.keepGeneration}
-    ) stale
+    SELECT generation
+    FROM repository_index_generations
+    WHERE index_id = ${options.indexId}
+      AND generation <> ${options.keepGeneration}
+      AND (
+        retention_status = 'PURGING'
+        OR status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+      )
     ORDER BY generation ASC
   `;
 
   const cleanedGenerations: number[] = [];
   for (const row of rows) {
+    const markStatus = await markGenerationForPurge(prisma, {
+      indexId: options.indexId,
+      generation: row.generation,
+      ...(options.hasDownstreamReferences
+        ? { hasDownstreamReferences: options.hasDownstreamReferences }
+        : {}),
+    });
+    if (markStatus !== 'marked' && markStatus !== 'already_purging') {
+      continue;
+    }
+
     const res = await cleanupGenerationChildRows(prisma, {
       indexId: options.indexId,
       generation: row.generation,
       ...(options.batchSize !== undefined ? { batchSize: options.batchSize } : {}),
+      verifyParentEligibility: true,
+      deleteGenerationRecord: true,
     });
     cleanedGenerations.push(row.generation);
     logger.info(

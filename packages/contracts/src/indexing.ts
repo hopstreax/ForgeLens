@@ -366,6 +366,7 @@ export type AnalyzeSymbolsResponse = z.infer<typeof AnalyzeSymbolsResponseSchema
 export const OutboxIndexingRequestedPayloadSchema = z.object({
   schemaVersion: z.literal(INDEXING_CONTRACT_VERSION),
   indexId: z.string().uuid(),
+  generationId: z.string().uuid(),
   inventoryId: z.string().uuid(),
   revisionId: z.string().uuid(),
   repositoryId: z.string().uuid(),

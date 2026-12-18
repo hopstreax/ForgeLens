@@ -110,6 +110,11 @@ enum IndexSemanticStatus {
   SKIPPED
 }
 
+enum GenerationRetentionStatus {
+  RETAINED
+  PURGING
+}
+
 enum IndexBatchStatus {
   COMPLETED
 }
@@ -310,20 +315,43 @@ model OutboxEvent {
   @@map("outbox_events")
 }
 
-/// Deterministic indexing metadata for a specific commit revision and analyzer version.
+/// Stable aggregate identity for commit-pinned indexing of a revision + analyzerVersion.
+/// Lifecycle, leases, hashes, and result counts live on immutable-at-terminal RepositoryIndexGeneration.
 model RepositoryIndex {
-  id                    String                       @id @default(uuid())
-  revisionId            String                       @map("revision_id")
-  revision              RepositoryRevision           @relation(fields: [revisionId], references: [id], onDelete: Cascade)
-  inventoryId           String                       @map("inventory_id")
-  inventory             RepositoryInventory          @relation(fields: [inventoryId, revisionId], references: [id, revisionId], onDelete: Cascade)
-  analyzerVersion       String                       @map("analyzer_version")
-  idempotencyKey        String                       @unique @map("idempotency_key")
-  status                IndexingStatus               @default(PENDING)
-  generation            Int                          @default(1)
-  attemptCount          Int                          @default(0) @map("attempt_count")
-  claimToken            String?                      @map("claim_token")
-  leaseExpiresAt        DateTime?                    @map("lease_expires_at")
+  id                       String                      @id @default(uuid())
+  revisionId               String                      @map("revision_id")
+  revision                 RepositoryRevision          @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  analyzerVersion          String                      @map("analyzer_version")
+  idempotencyKey           String                      @unique @map("idempotency_key")
+  generationCounter        Int                         @default(0) @map("generation_counter")
+  currentGenerationIndexId String?                     @map("current_generation_index_id")
+  currentGeneration        Int?                        @map("current_generation")
+  currentGenerationRecord  RepositoryIndexGeneration?  @relation("CurrentCompletedGeneration", fields: [currentGenerationIndexId, currentGeneration], references: [indexId, generation], onDelete: NoAction, onUpdate: NoAction)
+  createdAt                DateTime                    @default(now()) @map("created_at")
+  updatedAt                DateTime                    @updatedAt @map("updated_at")
+  generations              RepositoryIndexGeneration[] @relation("IndexGenerations")
+
+  @@unique([revisionId, analyzerVersion])
+  @@unique([currentGenerationIndexId, currentGeneration])
+  @@map("repository_indexes")
+}
+
+/// Generation-scoped indexing execution & immutable terminal result record.
+model RepositoryIndexGeneration {
+  id                         String                       @id @default(uuid())
+  indexId                    String                       @map("index_id")
+  index                      RepositoryIndex              @relation("IndexGenerations", fields: [indexId], references: [id], onDelete: Cascade)
+  generation                 Int
+  inventoryId                String                       @map("inventory_id")
+  revisionId                 String                       @map("revision_id")
+  inventory                  RepositoryInventory          @relation(fields: [inventoryId, revisionId], references: [id, revisionId], onDelete: Restrict)
+  status                     IndexingStatus               @default(QUEUED)
+  retentionStatus            GenerationRetentionStatus    @default(RETAINED) @map("retention_status")
+  attemptCount               Int                          @default(0) @map("attempt_count")
+  claimToken                 String?                      @map("claim_token")
+  leaseExpiresAt             DateTime?                    @map("lease_expires_at")
+  queuedOutboxEventId        String?                      @map("queued_outbox_event_id")
+  supersededFromGeneration   Int?                         @map("superseded_from_generation")
   effectiveVersionHash       String?                      @map("effective_version_hash") @db.VarChar(64)
   structuralVersionHash      String?                      @map("structural_version_hash") @db.VarChar(64)
   semanticVersionHash        String?                      @map("semantic_version_hash") @db.VarChar(64)
@@ -344,8 +372,10 @@ model RepositoryIndex {
   errorMessage               String?                      @map("error_message")
   startedAt                  DateTime?                    @map("started_at")
   completedAt                DateTime?                    @map("completed_at")
+  purgeStartedAt             DateTime?                    @map("purge_started_at")
   createdAt                  DateTime                     @default(now()) @map("created_at")
   updatedAt                  DateTime                     @updatedAt @map("updated_at")
+  currentForIndex            RepositoryIndex?             @relation("CurrentCompletedGeneration")
   batches                    RepositoryIndexBatch[]
   semanticProjects           RepositorySemanticProject[]
   symbols                    RepositorySymbol[]
@@ -354,66 +384,66 @@ model RepositoryIndex {
   fileOutcomes               RepositoryIndexFileOutcome[]
   diagnostics                RepositoryIndexDiagnostic[]
 
-  @@unique([revisionId, analyzerVersion])
-  @@index([revisionId, status])
+  @@unique([indexId, generation])
+  @@index([indexId, status])
   @@index([status, leaseExpiresAt])
-  @@map("repository_indexes")
+  @@index([retentionStatus, status, completedAt])
+  @@index([inventoryId])
+  @@map("repository_index_generations")
 }
 
 /// Explicit batch completion ledger for idempotent generation-scoped indexing persistence.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// Consumers must join repository_index_generations where status = 'COMPLETED' and retention_status = 'RETAINED'.
 model RepositoryIndexBatch {
-  id              String           @id @default(uuid())
-  indexId         String           @map("index_id")
-  index           RepositoryIndex  @relation(fields: [indexId], references: [id], onDelete: Cascade)
-  generation      Int
-  batchIndex      Int              @map("batch_index")
-  batchDigest     String           @map("batch_digest") @db.VarChar(64)
-  fileCount       Int              @default(0) @map("file_count")
-  symbolCount     Int              @default(0) @map("symbol_count")
-  edgeCount       Int              @default(0) @map("edge_count")
-  diagnosticCount Int              @default(0) @map("diagnostic_count")
-  status          IndexBatchStatus @default(COMPLETED)
-  createdAt       DateTime         @default(now()) @map("created_at")
+  id               String                    @id @default(uuid())
+  indexId          String                    @map("index_id")
+  generation       Int
+  generationRecord RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  batchIndex       Int                       @map("batch_index")
+  batchDigest      String                    @map("batch_digest") @db.VarChar(64)
+  fileCount        Int                       @default(0) @map("file_count")
+  symbolCount      Int                       @default(0) @map("symbol_count")
+  edgeCount        Int                       @default(0) @map("edge_count")
+  diagnosticCount  Int                       @default(0) @map("diagnostic_count")
+  status           IndexBatchStatus          @default(COMPLETED)
+  createdAt        DateTime                  @default(now()) @map("created_at")
 
   @@unique([indexId, generation, batchIndex])
   @@index([indexId, generation])
   @@map("repository_index_batches")
 }
 
-/// Extracted symbol scoped to a RepositoryIndex generation.
-/// Inherits revisionId and analyzerVersion through RepositoryIndex.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// Extracted symbol scoped to a RepositoryIndexGeneration.
 model RepositorySymbol {
-  id                 String                  @id @default(uuid())
-  indexId            String                  @map("index_id")
-  index              RepositoryIndex         @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  id                 String                    @id @default(uuid())
+  indexId            String                    @map("index_id")
   generation         Int
-  symbolId           String                  @map("symbol_id") @db.VarChar(64)
-  filePath           String                  @map("file_path")
+  generationRecord   RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  symbolId           String                    @map("symbol_id") @db.VarChar(64)
+  filePath           String                    @map("file_path")
   name               String
-  fullyQualifiedName String?                 @map("fully_qualified_name")
+  fullyQualifiedName String?                   @map("fully_qualified_name")
   kind               SymbolKind
   visibility         SymbolVisibility?
-  isExported         Boolean                 @default(false) @map("is_exported")
-  isDefaultExport    Boolean                 @default(false) @map("is_default_export")
-  parentSymbolId     String?                 @map("parent_symbol_id") @db.VarChar(64)
-  parentSymbol       RepositorySymbol?       @relation("SymbolParent", fields: [indexId, generation, parentSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
-  children           RepositorySymbol[]      @relation("SymbolParent")
-  overloadIndex      Int                     @map("overload_index")
+  isExported         Boolean                   @default(false) @map("is_exported")
+  isDefaultExport    Boolean                   @default(false) @map("is_default_export")
+  parentSymbolId     String?                   @map("parent_symbol_id") @db.VarChar(64)
+  parentSymbol       RepositorySymbol?         @relation("SymbolParent", fields: [indexId, generation, parentSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  children           RepositorySymbol[]        @relation("SymbolParent")
+  overloadIndex      Int                       @map("overload_index")
   signature          String?
-  parametersJson     Json                    @map("parameters_json")
-  returnType         String?                 @map("return_type")
-  startLine          Int                     @map("start_line")
-  startColumn        Int                     @map("start_column")
-  endLine            Int                     @map("end_line")
-  endColumn          Int                     @map("end_column")
+  parametersJson     Json                      @map("parameters_json")
+  returnType         String?                   @map("return_type")
+  startLine          Int                       @map("start_line")
+  startColumn        Int                       @map("start_column")
+  endLine            Int                       @map("end_line")
+  endColumn          Int                       @map("end_column")
   language           SupportedSourceLanguage
-  syntaxSource       SyntaxSource            @map("syntax_source")
-  semanticSource     SemanticSource?         @map("semantic_source")
-  createdAt          DateTime                @default(now()) @map("created_at")
-  outgoingEdges      RepositorySymbolEdge[]  @relation("SymbolEdgeSource")
-  incomingEdges      RepositorySymbolEdge[]  @relation("SymbolEdgeTarget")
+  syntaxSource       SyntaxSource              @map("syntax_source")
+  semanticSource     SemanticSource?           @map("semantic_source")
+  createdAt          DateTime                  @default(now()) @map("created_at")
+  outgoingEdges      RepositorySymbolEdge[]    @relation("SymbolEdgeSource")
+  incomingEdges      RepositorySymbolEdge[]    @relation("SymbolEdgeTarget")
 
   @@unique([indexId, generation, symbolId])
   @@index([indexId, generation, filePath])
@@ -422,83 +452,79 @@ model RepositorySymbol {
   @@map("repository_symbols")
 }
 
-/// Extracted module import/export edge scoped to a RepositoryIndex generation.
-/// Inherits revisionId and analyzerVersion through RepositoryIndex.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// Extracted module import/export edge scoped to a RepositoryIndexGeneration.
 model RepositoryModuleEdge {
-  id                 String                 @id @default(uuid())
-  indexId            String                 @map("index_id")
-  index              RepositoryIndex        @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  id                 String                    @id @default(uuid())
+  indexId            String                    @map("index_id")
   generation         Int
-  edgeKind           ModuleEdgeKind         @map("edge_kind")
-  sourcePath         String                 @map("source_path")
-  rawSpecifier       String?                @map("raw_specifier")
-  importedNames      String[]               @map("imported_names")
-  resolutionStatus   ModuleResolutionStatus @map("resolution_status")
-  resolvedTargetPath String?                @map("resolved_target_path")
-  startLine          Int                    @map("start_line")
-  startColumn        Int                    @map("start_column")
-  endLine            Int                    @map("end_line")
-  endColumn          Int                    @map("end_column")
-  syntaxSource       SyntaxSource           @map("syntax_source")
-  semanticSource     SemanticSource?        @map("semantic_source")
-  createdAt          DateTime               @default(now()) @map("created_at")
+  generationRecord   RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  edgeKind           ModuleEdgeKind            @map("edge_kind")
+  sourcePath         String                    @map("source_path")
+  rawSpecifier       String?                   @map("raw_specifier")
+  importedNames      String[]                  @map("imported_names")
+  resolutionStatus   ModuleResolutionStatus    @map("resolution_status")
+  resolvedTargetPath String?                   @map("resolved_target_path")
+  startLine          Int                       @map("start_line")
+  startColumn        Int                       @map("start_column")
+  endLine            Int                       @map("end_line")
+  endColumn          Int                       @map("end_column")
+  syntaxSource       SyntaxSource              @map("syntax_source")
+  semanticSource     SemanticSource?           @map("semantic_source")
+  createdAt          DateTime                  @default(now()) @map("created_at")
 
   @@index([indexId, generation, sourcePath])
   @@index([indexId, generation, resolvedTargetPath])
   @@map("repository_module_edges")
 }
 
-/// Durable semantic project execution ledger scoped to a RepositoryIndex generation.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// Durable semantic project execution ledger scoped to a RepositoryIndexGeneration.
 model RepositorySemanticProject {
-  id                  String              @id @default(uuid())
-  indexId             String              @map("index_id")
-  index               RepositoryIndex     @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  id                  String                    @id @default(uuid())
+  indexId             String                    @map("index_id")
   generation          Int
-  projectKey          String              @map("project_key")
-  configPath          String?             @map("config_path")
-  semanticVersionHash String              @map("semantic_version_hash") @db.VarChar(64)
-  inputDigest         String              @map("input_digest") @db.VarChar(64)
-  outputDigest        String              @map("output_digest") @db.VarChar(64)
+  generationRecord    RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  projectKey          String                    @map("project_key")
+  configPath          String?                   @map("config_path")
+  semanticVersionHash String                    @map("semantic_version_hash") @db.VarChar(64)
+  inputDigest         String                    @map("input_digest") @db.VarChar(64)
+  outputDigest        String                    @map("output_digest") @db.VarChar(64)
   status              IndexSemanticStatus
-  failureReason       String?             @map("failure_reason")
-  fileCount           Int                 @default(0) @map("file_count")
-  edgeCount           Int                 @default(0) @map("edge_count")
-  diagnosticCount     Int                 @default(0) @map("diagnostic_count")
-  durationMs          Int                 @default(0) @map("duration_ms")
-  createdAt           DateTime            @default(now()) @map("created_at")
+  failureReason       String?                   @map("failure_reason")
+  fileCount           Int                       @default(0) @map("file_count")
+  edgeCount           Int                       @default(0) @map("edge_count")
+  diagnosticCount     Int                       @default(0) @map("diagnostic_count")
+  durationMs          Int                       @default(0) @map("duration_ms")
+  createdAt           DateTime                  @default(now()) @map("created_at")
 
   @@unique([indexId, generation, projectKey])
   @@index([indexId, generation, status])
   @@map("repository_semantic_projects")
 }
 
-/// Generation-scoped semantic relationship edge anchored to RepositoryIndex.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// Generation-scoped semantic relationship edge anchored to RepositoryIndexGeneration.
 model RepositorySymbolEdge {
-  id               String                   @id @default(uuid())
-  indexId          String                   @map("index_id")
-  index            RepositoryIndex          @relation(fields: [indexId], references: [id], onDelete: Cascade)
+  id               String                    @id @default(uuid())
+  indexId          String                    @map("index_id")
   generation       Int
-  edgeId           String                   @map("edge_id") @db.VarChar(64)
-  edgeKind         SymbolEdgeKind           @map("edge_kind")
-  sourceFilePath   String                   @map("source_file_path")
-  sourceSymbolId   String?                  @map("source_symbol_id") @db.VarChar(64)
-  sourceSymbol     RepositorySymbol?        @relation("SymbolEdgeSource", fields: [indexId, generation, sourceSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
-  targetFilePath   String?                  @map("target_file_path")
-  targetSymbolId   String?                  @map("target_symbol_id") @db.VarChar(64)
-  targetSymbol     RepositorySymbol?        @relation("SymbolEdgeTarget", fields: [indexId, generation, targetSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
-  externalPackage  String?                  @map("external_package")
-  rawName          String                   @map("raw_name")
-  resolutionStatus SemanticResolutionStatus @map("resolution_status")
-  resolutionReason String?                  @map("resolution_reason")
-  startLine        Int                      @map("start_line")
-  startColumn      Int                      @map("start_column")
-  endLine          Int                      @map("end_line")
-  endColumn        Int                      @map("end_column")
-  semanticSource   SemanticSource           @map("semantic_source")
-  createdAt        DateTime                 @default(now()) @map("created_at")
+  generationRecord RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  edgeId           String                    @map("edge_id") @db.VarChar(64)
+  edgeKind         SymbolEdgeKind            @map("edge_kind")
+  sourceFilePath   String                    @map("source_file_path")
+  sourceSymbolId   String?                   @map("source_symbol_id") @db.VarChar(64)
+  sourceSymbol     RepositorySymbol?         @relation("SymbolEdgeSource", fields: [indexId, generation, sourceSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  targetFilePath   String?                   @map("target_file_path")
+  targetSymbolId   String?                   @map("target_symbol_id") @db.VarChar(64)
+  targetSymbol     RepositorySymbol?         @relation("SymbolEdgeTarget", fields: [indexId, generation, targetSymbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  externalPackage  String?                   @map("external_package")
+  rawName          String                    @map("raw_name")
+  resolutionStatus SemanticResolutionStatus  @map("resolution_status")
+  resolutionReason String?                   @map("resolution_reason")
+  startLine        Int                       @map("start_line")
+  startColumn      Int                       @map("start_column")
+  endLine          Int                       @map("end_line")
+  endColumn        Int                       @map("end_column")
+  semanticSource   SemanticSource            @map("semantic_source")
+  createdAt        DateTime                  @default(now()) @map("created_at")
 
   @@unique([indexId, generation, edgeId])
   @@index([indexId, generation, sourceSymbolId, edgeKind])
@@ -508,44 +534,42 @@ model RepositorySymbolEdge {
   @@map("repository_symbol_edges")
 }
 
-/// Per-file indexing disposition scoped to a RepositoryIndex generation.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// Per-file indexing disposition scoped to a RepositoryIndexGeneration.
 model RepositoryIndexFileOutcome {
-  id              String                   @id @default(uuid())
-  indexId         String                   @map("index_id")
-  index           RepositoryIndex          @relation(fields: [indexId], references: [id], onDelete: Cascade)
-  generation      Int
-  path            String
-  objectSha       String                   @map("object_sha") @db.VarChar(64)
-  language        SupportedSourceLanguage?
-  status          IndexFileOutcomeStatus
-  symbolCount     Int                      @default(0) @map("symbol_count")
-  edgeCount       Int                      @default(0) @map("edge_count")
-  diagnosticCount Int                      @default(0) @map("diagnostic_count")
-  errorCode       String?                  @map("error_code")
-  errorMessage    String?                  @map("error_message")
-  createdAt       DateTime                 @default(now()) @map("created_at")
+  id               String                    @id @default(uuid())
+  indexId          String                    @map("index_id")
+  generation       Int
+  generationRecord RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  path             String
+  objectSha        String                    @map("object_sha") @db.VarChar(64)
+  language         SupportedSourceLanguage?
+  status           IndexFileOutcomeStatus
+  symbolCount      Int                       @default(0) @map("symbol_count")
+  edgeCount        Int                       @default(0) @map("edge_count")
+  diagnosticCount  Int                       @default(0) @map("diagnostic_count")
+  errorCode        String?                   @map("error_code")
+  errorMessage     String?                   @map("error_message")
+  createdAt        DateTime                  @default(now()) @map("created_at")
 
   @@unique([indexId, generation, path])
   @@index([indexId, generation, status])
   @@map("repository_index_file_outcomes")
 }
 
-/// File-level or parse diagnostic scoped to a RepositoryIndex generation.
-/// Consumers must join repository_indexes where status = 'COMPLETED' and generation matches.
+/// File-level or parse diagnostic scoped to a RepositoryIndexGeneration.
 model RepositoryIndexDiagnostic {
-  id          String             @id @default(uuid())
-  indexId     String             @map("index_id")
-  index       RepositoryIndex    @relation(fields: [indexId], references: [id], onDelete: Cascade)
-  generation  Int
-  filePath    String             @map("file_path")
-  severity    DiagnosticSeverity
-  code        String
-  message     String
-  startLine   Int?               @map("start_line")
-  startColumn Int?               @map("start_column")
-  source      DiagnosticSource
-  createdAt   DateTime           @default(now()) @map("created_at")
+  id               String                    @id @default(uuid())
+  indexId          String                    @map("index_id")
+  generation       Int
+  generationRecord RepositoryIndexGeneration @relation(fields: [indexId, generation], references: [indexId, generation], onDelete: Restrict, onUpdate: NoAction)
+  filePath         String                    @map("file_path")
+  severity         DiagnosticSeverity
+  code             String
+  message          String
+  startLine        Int?                      @map("start_line")
+  startColumn      Int?                      @map("start_column")
+  source           DiagnosticSource
+  createdAt        DateTime                  @default(now()) @map("created_at")
 
   @@index([indexId, generation, filePath])
   @@map("repository_index_diagnostics")
@@ -593,7 +617,7 @@ model RepositoryInventory {
   createdAt          DateTime                  @default(now()) @map("created_at")
   updatedAt          DateTime                  @updatedAt @map("updated_at")
   files              RepositoryInventoryFile[]
-  indexes            RepositoryIndex[]
+  indexGenerations   RepositoryIndexGeneration[]
 
   @@unique([id, revisionId])
   @@unique([revisionId, inventoryVersion])

@@ -63,6 +63,7 @@ export interface RunSemanticPhaseOptions {
   prisma: PrismaClient;
   logger: Logger;
   indexId: string;
+  generationId: string;
   generation: number;
   claimToken: string;
   bareRepoPath: string;
@@ -317,6 +318,7 @@ async function loadSemanticConfigFiles(options: {
 async function persistProjectOutcomeAtomically(options: {
   prisma: PrismaClient;
   indexId: string;
+  generationId: string;
   generation: number;
   claimToken: string;
   projectKey: string;
@@ -368,11 +370,10 @@ async function persistProjectOutcomeAtomically(options: {
   });
 
   return options.prisma.$transaction(async (tx) => {
-    const owned = await tx.repositoryIndex.updateMany({
+    const owned = await tx.repositoryIndexGeneration.updateMany({
       where: {
-        id: options.indexId,
+        id: options.generationId,
         status: 'RUNNING',
-        generation: options.generation,
         claimToken: options.claimToken,
       },
       data: { updatedAt: new Date() },
@@ -490,6 +491,7 @@ export async function runSemanticEnrichmentPhase(
     prisma,
     logger,
     indexId,
+    generationId,
     generation,
     claimToken,
     bareRepoPath,
@@ -632,6 +634,7 @@ export async function runSemanticEnrichmentPhase(
       prisma,
       logger,
       indexId,
+      generationId,
       generation,
       claimToken,
       bareRepoPath,
@@ -661,6 +664,7 @@ async function executeSingleSemanticProject(options: {
   prisma: PrismaClient;
   logger: Logger;
   indexId: string;
+  generationId: string;
   generation: number;
   claimToken: string;
   bareRepoPath: string;
@@ -683,6 +687,7 @@ async function executeSingleSemanticProject(options: {
     prisma,
     logger,
     indexId,
+    generationId,
     generation,
     claimToken,
     bareRepoPath,
@@ -717,6 +722,7 @@ async function executeSingleSemanticProject(options: {
     return persistProjectOutcomeAtomically({
       prisma,
       indexId,
+      generationId,
       generation,
       claimToken,
       projectKey: project.projectKey,
@@ -762,6 +768,7 @@ async function executeSingleSemanticProject(options: {
       return persistProjectOutcomeAtomically({
         prisma,
         indexId,
+        generationId,
         generation,
         claimToken,
         projectKey: project.projectKey,
@@ -903,6 +910,7 @@ async function executeSingleSemanticProject(options: {
         return persistProjectOutcomeAtomically({
           prisma,
           indexId,
+          generationId,
           generation,
           claimToken,
           projectKey: project.projectKey,
@@ -936,6 +944,7 @@ async function executeSingleSemanticProject(options: {
   return persistProjectOutcomeAtomically({
     prisma,
     indexId,
+    generationId,
     generation,
     claimToken,
     projectKey: project.projectKey,

@@ -10,7 +10,7 @@ import { OUTBOX_EVENT_INDEXING_REQUESTED, REPOSITORY_INDEXING_QUEUE } from '@for
 import { createPrismaClient, type PrismaClient } from '@forgelens/database';
 import { createLogger } from '@forgelens/logger';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AnalyzerClient, AnalyzerClientError } from '../indexing/analyzer-client.js';
+import { AnalyzerClient } from '../indexing/analyzer-client.js';
 import { sweepStaleIndexGenerations } from '../indexing/cleanup.js';
 import {
   buildIndexingJobId,
@@ -173,7 +173,10 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
     const index = await prisma.repositoryIndex.findUniqueOrThrow({
       where: { idempotencyKey: `${rev.id}:${analyzerVersion}` },
     });
-    return { repo, rev, inv, index };
+    const generation = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+      where: { indexId_generation: { indexId: index.id, generation: 1 } },
+    });
+    return { repo, rev, inv, index, generation };
   }
 
   beforeAll(async () => {
@@ -259,8 +262,24 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
     }
     for (const repoId of createdRepoIds) {
       await prisma.outboxEvent.deleteMany({
-        where: { aggregateType: 'RepositoryIndex' },
+        where: { aggregateType: 'RepositoryIndexGeneration' },
       });
+      const indexes = await prisma.repositoryIndex.findMany({
+        where: { revision: { repositoryId: repoId } },
+        select: { id: true },
+      });
+      const indexIds = indexes.map((i) => i.id);
+      if (indexIds.length > 0) {
+        await prisma.repositoryIndexDiagnostic.deleteMany({ where: { indexId: { in: indexIds } } });
+        await prisma.repositorySymbolEdge.deleteMany({ where: { indexId: { in: indexIds } } });
+        await prisma.repositorySemanticProject.deleteMany({ where: { indexId: { in: indexIds } } });
+        await prisma.repositoryModuleEdge.deleteMany({ where: { indexId: { in: indexIds } } });
+        await prisma.repositoryIndexFileOutcome.deleteMany({
+          where: { indexId: { in: indexIds } },
+        });
+        await prisma.repositorySymbol.deleteMany({ where: { indexId: { in: indexIds } } });
+        await prisma.repositoryIndexBatch.deleteMany({ where: { indexId: { in: indexIds } } });
+      }
       await prisma.repository.delete({ where: { id: repoId } }).catch(() => undefined);
     }
     await prisma?.$disconnect();
@@ -273,7 +292,7 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
   }, 30_000);
 
   it('Scenario A & B: executes full live pipeline via outbox + Redis/BullMQ + Python analyzer and verifies duplicate delivery idempotency', async () => {
-    const { repo, rev, inv, index } = await seedFixtureRepo();
+    const { repo, rev, inv, index, generation } = await seedFixtureRepo();
     const queue = new Queue(REPOSITORY_INDEXING_QUEUE, { connection: redis });
     const analyzerClient = new AnalyzerClient({
       baseUrl: analyzerBaseUrl,
@@ -304,7 +323,9 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
 
       await waitForCondition(
         async () => {
-          const row = await prisma.repositoryIndex.findUnique({ where: { id: index.id } });
+          const row = await prisma.repositoryIndexGeneration.findUnique({
+            where: { id: generation.id },
+          });
           return row?.status === 'COMPLETED';
         },
         30_000,
@@ -335,7 +356,7 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
             indexId: visible!.index.id,
             generation: visible!.index.generation,
             status: visible!.index.status,
-            analyzerVersion: visible!.index.analyzerVersion,
+            analyzerVersion: index.analyzerVersion,
             effectiveVersionHash: visible!.index.effectiveVersionHash,
             eligibleFileCount: visible!.index.eligibleFileCount,
             indexedFileCount: visible!.index.indexedFileCount,
@@ -353,10 +374,11 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
       // Scenario B: Duplicate delivery of identical job must not duplicate rows or corrupt COMPLETED
       const dupOut = await processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, visible!.index.generation),
+          id: buildIndexingJobId(generation.id, generation.queuedOutboxEventId ?? randomUUID()),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: generation.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
@@ -365,7 +387,7 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
             generation: visible!.index.generation,
             outboxEventId: randomUUID(),
           },
-          opts: { attempts: 3 },
+          opts: { attempts: 1 },
           attemptsMade: 0,
         } as unknown as Job,
         prisma,
@@ -383,7 +405,7 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
   }, 45_000);
 
   it('Scenario C: handles analyzer unavailability with retryable QUEUED state and recovers when available', async () => {
-    const { repo, rev, inv, index } = await seedFixtureRepo();
+    const { repo, rev, inv, index, generation } = await seedFixtureRepo();
     const deadPort = await findFreePort();
     const deadClient = new AnalyzerClient({
       baseUrl: `http://127.0.0.1:${deadPort}`,
@@ -396,46 +418,60 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
       requestTimeoutMs: 30_000,
     });
 
-    const job = (attemptMade: number) =>
+    const job = (outboxEventId: string) =>
       ({
-        id: buildIndexingJobId(index.id, 1),
+        id: buildIndexingJobId(generation.id, outboxEventId),
         data: {
           schemaVersion: 'v1',
           indexId: index.id,
+          generationId: generation.id,
           inventoryId: inv.id,
           revisionId: rev.id,
           repositoryId: repo.id,
           commitSha,
           analyzerVersion: '0.1.0',
           generation: 1,
-          outboxEventId: randomUUID(),
+          outboxEventId,
         },
-        opts: { attempts: 3 },
-        attemptsMade: attemptMade,
+        opts: { attempts: 1 },
+        attemptsMade: 0,
       }) as unknown as Job;
 
-    await expect(
-      processRepositoryIndexing(job(0), prisma, logger, {
-        config: { snapshotStorageDir: snapshotRoot, maxLocalRetries: 0 },
+    const requeued = await processRepositoryIndexing(
+      job(generation.queuedOutboxEventId ?? randomUUID()),
+      prisma,
+      logger,
+      {
+        config: { snapshotStorageDir: snapshotRoot, maxLocalRetries: 0, maxExecutionAttempts: 3 },
         deps: { analyzerClient: deadClient },
-      }),
-    ).rejects.toThrow(AnalyzerClientError);
+      },
+    );
+    expect(requeued.status).toBe('requeued');
+    if (requeued.status !== 'requeued') throw new Error('expected requeued');
 
-    const midState = await prisma.repositoryIndex.findUniqueOrThrow({ where: { id: index.id } });
+    const midState = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+      where: { id: generation.id },
+    });
     expect(midState.status).toBe('QUEUED');
     expect(midState.generation).toBe(1);
+    expect(midState.queuedOutboxEventId).toBe(requeued.nextOutboxEventId);
     expect(await findVisibleCompletedIndex(prisma, rev.id, '0.1.0')).toBeNull();
 
-    // Analyzer recovers -> same generation completes cleanly
-    const recovered = await processRepositoryIndexing(job(1), prisma, logger, {
-      config: { snapshotStorageDir: snapshotRoot },
-      deps: { analyzerClient: liveClient },
-    });
+    // Analyzer recovers -> same generation completes cleanly with new authorized outbox event
+    const recovered = await processRepositoryIndexing(
+      job(requeued.nextOutboxEventId!),
+      prisma,
+      logger,
+      {
+        config: { snapshotStorageDir: snapshotRoot, maxExecutionAttempts: 3 },
+        deps: { analyzerClient: liveClient },
+      },
+    );
     expect(recovered.status).toBe('completed');
   }, 30_000);
 
   it('Scenario D: graceful shutdown preserves generation/QUEUED and abrupt lease expiry recovers to generation+1', async () => {
-    const { repo, rev, inv, index } = await seedFixtureRepo();
+    const { repo, rev, inv, index, generation } = await seedFixtureRepo();
     const liveClient = new AnalyzerClient({
       baseUrl: analyzerBaseUrl,
       internalToken,
@@ -445,67 +481,73 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
     // Graceful shutdown preserves generation and sets QUEUED
     const shutdownController = new AbortController();
     shutdownController.abort();
-    await expect(
-      processRepositoryIndexing(
-        {
-          id: buildIndexingJobId(index.id, 1),
-          data: {
-            schemaVersion: 'v1',
-            indexId: index.id,
-            inventoryId: inv.id,
-            revisionId: rev.id,
-            repositoryId: repo.id,
-            commitSha,
-            analyzerVersion: '0.1.0',
-            generation: 1,
-            outboxEventId: randomUUID(),
-          },
-          opts: { attempts: 3 },
-          attemptsMade: 0,
-        } as unknown as Job,
-        prisma,
-        logger,
-        {
-          shutdownSignal: shutdownController.signal,
-          config: { snapshotStorageDir: snapshotRoot },
-          deps: { analyzerClient: liveClient },
+    const shutdownOutcome = await processRepositoryIndexing(
+      {
+        id: buildIndexingJobId(generation.id, generation.queuedOutboxEventId!),
+        data: {
+          schemaVersion: 'v1',
+          indexId: index.id,
+          generationId: generation.id,
+          inventoryId: inv.id,
+          revisionId: rev.id,
+          repositoryId: repo.id,
+          commitSha,
+          analyzerVersion: '0.1.0',
+          generation: 1,
+          outboxEventId: generation.queuedOutboxEventId!,
         },
-      ),
-    ).rejects.toMatchObject({ code: 'INDEX_WORKER_SHUTDOWN', retryable: true });
+        opts: { attempts: 1 },
+        attemptsMade: 0,
+      } as unknown as Job,
+      prisma,
+      logger,
+      {
+        shutdownSignal: shutdownController.signal,
+        config: { snapshotStorageDir: snapshotRoot },
+        deps: { analyzerClient: liveClient },
+      },
+    );
+    expect(shutdownOutcome).toMatchObject({ status: 'requeued', reason: 'shutdown' });
 
-    const afterShutdown = await prisma.repositoryIndex.findUniqueOrThrow({
-      where: { id: index.id },
+    const afterShutdown = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+      where: { id: generation.id },
     });
     expect(afterShutdown.status).toBe('QUEUED');
     expect(afterShutdown.generation).toBe(1);
 
-    // Simulate abrupt termination leaving expired RUNNING lease -> durable recovery bumps generation to 2
-    await prisma.repositoryIndex.update({
-      where: { id: index.id },
+    // Simulate abrupt termination leaving expired RUNNING lease -> durable recovery marks gen 1 FAILED and allocates gen 2
+    await prisma.repositoryIndexGeneration.update({
+      where: { id: generation.id },
       data: {
         status: 'RUNNING',
         claimToken: 'crashed-worker',
         leaseExpiresAt: new Date(Date.now() - 5_000),
+        queuedOutboxEventId: null,
       },
     });
     const recoveredRows = await recoverExpiredIndexes(prisma, logger, { batchSize: 10 });
-    expect(recoveredRows.some((r) => r.id === index.id && r.generation === 2)).toBe(true);
+    const recoveredRow = recoveredRows.find((r) => r.id === index.id && r.generation === 2);
+    expect(recoveredRow).toBeDefined();
 
+    const gen2 = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+      where: { id: recoveredRow!.generationId },
+    });
     const out = await processRepositoryIndexing(
       {
-        id: buildIndexingJobId(index.id, 2),
+        id: buildIndexingJobId(gen2.id, gen2.queuedOutboxEventId!),
         data: {
           schemaVersion: 'v1',
           indexId: index.id,
+          generationId: gen2.id,
           inventoryId: inv.id,
           revisionId: rev.id,
           repositoryId: repo.id,
           commitSha,
           analyzerVersion: '0.1.0',
           generation: 2,
-          outboxEventId: randomUUID(),
+          outboxEventId: gen2.queuedOutboxEventId!,
         },
-        opts: { attempts: 3 },
+        opts: { attempts: 1 },
         attemptsMade: 0,
       } as unknown as Job,
       prisma,
@@ -518,7 +560,7 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
   }, 30_000);
 
   it('Scenario E & F: enforces internal token auth failure cleanup and rejects version mismatch', async () => {
-    const { repo, rev, inv, index } = await seedFixtureRepo();
+    const { repo, rev, inv, index, generation } = await seedFixtureRepo();
     const badAuthClient = new AnalyzerClient({
       baseUrl: analyzerBaseUrl,
       internalToken: 'wrong-token-' + 'x'.repeat(24),
@@ -528,19 +570,20 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
     await expect(
       processRepositoryIndexing(
         {
-          id: buildIndexingJobId(index.id, 1),
+          id: buildIndexingJobId(generation.id, generation.queuedOutboxEventId!),
           data: {
             schemaVersion: 'v1',
             indexId: index.id,
+            generationId: generation.id,
             inventoryId: inv.id,
             revisionId: rev.id,
             repositoryId: repo.id,
             commitSha,
             analyzerVersion: '0.1.0',
             generation: 1,
-            outboxEventId: randomUUID(),
+            outboxEventId: generation.queuedOutboxEventId!,
           },
-          opts: { attempts: 3 },
+          opts: { attempts: 1 },
           attemptsMade: 0,
         } as unknown as Job,
         prisma,
@@ -549,7 +592,9 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
       ),
     ).rejects.toThrow(/token|unauthorized/i);
 
-    const failedRow = await prisma.repositoryIndex.findUniqueOrThrow({ where: { id: index.id } });
+    const failedRow = await prisma.repositoryIndexGeneration.findUniqueOrThrow({
+      where: { id: generation.id },
+    });
     expect(failedRow.status).toBe('FAILED');
     expect(failedRow.errorCode).toBe('ANALYZER_UNAUTHORIZED');
     expect(await findVisibleCompletedIndex(prisma, rev.id, '0.1.0')).toBeNull();
@@ -597,8 +642,8 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
     // Check outbox event table uses expected event type
     const events = await prisma.outboxEvent.findMany({
       where: {
-        aggregateType: 'RepositoryIndex',
-        aggregateId: index.id,
+        aggregateType: 'RepositoryIndexGeneration',
+        aggregateId: generation.id,
         eventType: OUTBOX_EVENT_INDEXING_REQUESTED,
       },
     });
@@ -606,7 +651,7 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
   }, 30_000);
 
   it('Scenario G: deterministically splits batches when live analyzer response exceeds maxResponseBytes', async () => {
-    const { repo, rev, inv, index } = await seedFixtureRepo();
+    const { repo, rev, inv, index, generation } = await seedFixtureRepo();
     const versionProbe = new AnalyzerClient({
       baseUrl: analyzerBaseUrl,
       internalToken,
@@ -658,19 +703,20 @@ describe.skipIf(!RUN_E2E)('Milestone 2.1D live end-to-end indexing pipeline', ()
 
     const out = await processRepositoryIndexing(
       {
-        id: buildIndexingJobId(index.id, 1),
+        id: buildIndexingJobId(generation.id, generation.queuedOutboxEventId!),
         data: {
           schemaVersion: 'v1',
           indexId: index.id,
+          generationId: generation.id,
           inventoryId: inv.id,
           revisionId: rev.id,
           repositoryId: repo.id,
           commitSha,
           analyzerVersion: '0.1.0',
           generation: 1,
-          outboxEventId: randomUUID(),
+          outboxEventId: generation.queuedOutboxEventId!,
         },
-        opts: { attempts: 3 },
+        opts: { attempts: 1 },
         attemptsMade: 0,
       } as unknown as Job,
       prisma,
