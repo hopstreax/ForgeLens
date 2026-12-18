@@ -2,12 +2,16 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 export const INVESTIGATION_CONTRACT_VERSION = 'v1' as const;
+export const INVESTIGATION_QUEUE = 'investigation' as const;
 export const OUTBOX_EVENT_INVESTIGATION_REQUESTED = 'investigation.requested.v1' as const;
 
 export const MAX_INVESTIGATION_IDEMPOTENCY_KEY_CHARS = 128;
 export const MAX_INVESTIGATION_BUG_REPORT_CHARS = 32_768;
 export const MAX_INVESTIGATION_SYMPTOMS = 25;
 export const MAX_INVESTIGATION_SYMPTOM_CHARS = 4_096;
+export const MAX_LOCALIZATIONS_PER_SYMPTOM = 20;
+export const MAX_LOCALIZATIONS_PER_INVESTIGATION = 100;
+export const MAX_INVESTIGATION_EXECUTION_ATTEMPTS = 3;
 
 export const InvestigationStatusSchema = z.enum([
   'QUEUED',
@@ -101,6 +105,64 @@ export const OutboxInvestigationRequestedPayloadSchema = z.object({
 export type OutboxInvestigationRequestedPayload = z.infer<
   typeof OutboxInvestigationRequestedPayloadSchema
 >;
+
+export const InvestigationJobPayloadSchema = OutboxInvestigationRequestedPayloadSchema.extend({
+  outboxEventId: z.string().uuid(),
+});
+export type InvestigationJobPayload = z.infer<typeof InvestigationJobPayloadSchema>;
+
+export const LocalizationMatchKindSchema = z.enum([
+  'FILE_LINE_HIT',
+  'EXACT_PATH',
+  'PATH_SUFFIX',
+  'QUALIFIED_NAME',
+  'EXACT_SYMBOL',
+]);
+export type LocalizationMatchKind = z.infer<typeof LocalizationMatchKindSchema>;
+
+/**
+ * Computes a deterministic 64-char SHA-256 localizationKey for an InvestigationLocalization
+ * candidate, guaranteeing duplicate prevention uniformly whether symbolId/startLine are null or non-null.
+ */
+export function computeInvestigationLocalizationKey(input: {
+  symptomId: string;
+  matchKind: LocalizationMatchKind;
+  filePath: string;
+  symbolId: string | null;
+  startLine: number | null;
+  startColumn: number | null;
+}): string {
+  const canonical = JSON.stringify([
+    input.symptomId,
+    input.matchKind,
+    input.filePath,
+    input.symbolId ?? '',
+    input.startLine ?? -1,
+    input.startColumn ?? -1,
+  ]);
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+export const InvestigationLocalizationDtoSchema = z.object({
+  id: z.string().uuid(),
+  investigationId: z.string().uuid(),
+  symptomId: z.string().uuid(),
+  indexId: z.string().uuid(),
+  generation: z.number().int().min(1),
+  symbolId: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullable(),
+  localizationKey: z.string().regex(/^[0-9a-f]{64}$/),
+  filePath: z.string().min(1),
+  startLine: z.number().int().min(1).nullable(),
+  startColumn: z.number().int().min(1).nullable(),
+  matchKind: LocalizationMatchKindSchema,
+  score: z.number().int().min(0),
+  matchedToken: z.string().min(1),
+  createdAt: z.string().datetime(),
+});
+export type InvestigationLocalizationDto = z.infer<typeof InvestigationLocalizationDtoSchema>;
 
 export const InvestigationSymptomDtoSchema = z.object({
   id: z.string().uuid(),

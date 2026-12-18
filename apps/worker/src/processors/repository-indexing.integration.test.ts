@@ -3187,6 +3187,7 @@ describe('repository-indexing PostgreSQL integration', () => {
           idempotencyKey: 'cleanup-block-check',
           requestDigest: 'a'.repeat(64),
           bugReport: 'Pinned bug',
+          queuedOutboxEventId: randomUUID(),
         },
       });
 

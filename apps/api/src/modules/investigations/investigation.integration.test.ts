@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  computeInvestigationLocalizationKey,
   computeInvestigationRequestDigest,
   OUTBOX_EVENT_INVESTIGATION_REQUESTED,
 } from '@forgelens/contracts';
@@ -160,6 +161,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
         },
       });
       expect(outboxEvents).toHaveLength(1);
+      const dbInv = await prisma.investigation.findUniqueOrThrow({ where: { id: created.id } });
+      expect(dbInv.queuedOutboxEventId).toBe(outboxEvents[0]!.id);
       expect(outboxEvents[0]!.payload).toEqual({
         schemaVersion: 'v1',
         investigationId: created.id,
@@ -399,6 +402,7 @@ describe('investigation domain & API PostgreSQL integration', () => {
             idempotencyKey: 'db-trigger-check',
             requestDigest: 'a'.repeat(64),
             bugReport: 'Bypass attempt',
+            queuedOutboxEventId: randomUUID(),
           },
         }),
       ).rejects.toThrow(/cannot pin/i);
@@ -415,6 +419,7 @@ describe('investigation domain & API PostgreSQL integration', () => {
             idempotencyKey: 'db-fk-check',
             requestDigest: 'a'.repeat(64),
             bugReport: 'Cross-repo FK bypass',
+            queuedOutboxEventId: randomUUID(),
           },
         }),
       ).rejects.toThrow();
@@ -598,10 +603,10 @@ describe('investigation domain & API PostgreSQL integration', () => {
       await prisma.$executeRaw`
         INSERT INTO investigations (
           id, repository_id, revision_id, index_id, generation_id, generation,
-          idempotency_key, request_digest, bug_report, status
+          idempotency_key, request_digest, bug_report, status, queued_outbox_event_id
         ) VALUES (
           ${directId}, ${fx.repo.id}, ${fx.rev.id}, ${fx.index.id}, ${fx.gen1Completed.id}, 1,
-          'direct-ok', ${'a'.repeat(64)}, 'Direct SQL bug', 'QUEUED'::"InvestigationStatus"
+          'direct-ok', ${'a'.repeat(64)}, 'Direct SQL bug', 'QUEUED'::"InvestigationStatus", ${randomUUID()}
         )
       `;
 
@@ -644,10 +649,10 @@ describe('investigation domain & API PostgreSQL integration', () => {
           prisma.$executeRaw`
             INSERT INTO investigations (
               id, repository_id, revision_id, index_id, generation_id, generation,
-              idempotency_key, request_digest, bug_report, status
+              idempotency_key, request_digest, bug_report, status, queued_outbox_event_id
             ) VALUES (
               ${randomUUID()}, ${fx.repo.id}, ${fx.rev.id}, ${fx.index.id}, ${badGen.id}, ${badGen.generation},
-              ${`direct-bad-${badGen.generation}`}, ${'b'.repeat(64)}, 'Should fail', 'QUEUED'::"InvestigationStatus"
+              ${`direct-bad-${badGen.generation}`}, ${'b'.repeat(64)}, 'Should fail', 'QUEUED'::"InvestigationStatus", ${randomUUID()}
             )
           `,
         ).rejects.toThrow(/cannot pin/i);
@@ -662,10 +667,10 @@ describe('investigation domain & API PostgreSQL integration', () => {
         prisma.$executeRaw`
           INSERT INTO investigations (
             id, repository_id, revision_id, index_id, generation_id, generation,
-            idempotency_key, request_digest, bug_report, status
+            idempotency_key, request_digest, bug_report, status, queued_outbox_event_id
           ) VALUES (
             ${randomUUID()}, ${fx.repo.id}, ${fx.rev.id}, ${fx.index.id}, ${genRunning.id}, ${genRunning.generation},
-            'direct-bad-running', ${'b'.repeat(64)}, 'Should fail', 'QUEUED'::"InvestigationStatus"
+            'direct-bad-running', ${'b'.repeat(64)}, 'Should fail', 'QUEUED'::"InvestigationStatus", ${randomUUID()}
           )
         `,
       ).rejects.toThrow(/cannot pin/i);
@@ -679,10 +684,10 @@ describe('investigation domain & API PostgreSQL integration', () => {
       const directRaceInsert = prisma.$executeRaw`
         INSERT INTO investigations (
           id, repository_id, revision_id, index_id, generation_id, generation,
-          idempotency_key, request_digest, bug_report, status
+          idempotency_key, request_digest, bug_report, status, queued_outbox_event_id
         ) VALUES (
           ${randomUUID()}, ${fx.repo.id}, ${fx.rev.id}, ${fx.index.id}, ${genRunning.id}, ${genRunning.generation},
-          'direct-race', ${'c'.repeat(64)}, 'Direct race bug', 'QUEUED'::"InvestigationStatus"
+          'direct-race', ${'c'.repeat(64)}, 'Direct race bug', 'QUEUED'::"InvestigationStatus", ${randomUUID()}
         )
       `;
 
@@ -766,10 +771,10 @@ describe('investigation domain & API PostgreSQL integration', () => {
         await tx.$executeRaw`
           INSERT INTO investigations (
             id, repository_id, revision_id, index_id, generation_id, generation,
-            idempotency_key, request_digest, bug_report, status
+            idempotency_key, request_digest, bug_report, status, queued_outbox_event_id
           ) VALUES (
             ${randomUUID()}, ${fxA.repo.id}, ${fxA.rev.id}, ${fxA.index.id}, ${fxA.gen1Completed.id}, 1,
-            'order-a-direct', ${'d'.repeat(64)}, 'Order A bug', 'QUEUED'::"InvestigationStatus"
+            'order-a-direct', ${'d'.repeat(64)}, 'Order A bug', 'QUEUED'::"InvestigationStatus", ${randomUUID()}
           )
         `;
         aInsertReady.resolve();
@@ -848,10 +853,10 @@ describe('investigation domain & API PostgreSQL integration', () => {
           tx.$executeRaw`
           INSERT INTO investigations (
             id, repository_id, revision_id, index_id, generation_id, generation,
-            idempotency_key, request_digest, bug_report, status
+            idempotency_key, request_digest, bug_report, status, queued_outbox_event_id
           ) VALUES (
             ${randomUUID()}, ${fxB.repo.id}, ${fxB.rev.id}, ${fxB.index.id}, ${fxB.gen1Completed.id}, 1,
-            'order-b-direct', ${'e'.repeat(64)}, 'Order B bug', 'QUEUED'::"InvestigationStatus"
+            'order-b-direct', ${'e'.repeat(64)}, 'Order B bug', 'QUEUED'::"InvestigationStatus", ${randomUUID()}
           )
         `,
       );
@@ -875,4 +880,248 @@ describe('investigation domain & API PostgreSQL integration', () => {
       await deleteTestRepositories(prisma, [fxA.repo.id, fxB.repo.id]);
     }
   }, 15_000);
+
+  it('enforces Stage 3.1B-1 lifecycle trigger invariants and InvestigationLocalization FKs and deduplication', async () => {
+    if (!dbAvailable) return;
+    const fxA = await seedRepoWithGenerations();
+    const fxB = await seedRepoWithGenerations();
+    const app = buildApp({ logger, prisma });
+
+    try {
+      const symId = 'f'.repeat(64);
+      await prisma.repositorySymbol.create({
+        data: {
+          indexId: fxA.index.id,
+          generation: 1,
+          symbolId: symId,
+          filePath: 'src/auth.ts',
+          name: 'login',
+          kind: 'FUNCTION',
+          overloadIndex: 0,
+          parametersJson: [],
+          startLine: 10,
+          startColumn: 1,
+          endLine: 20,
+          endColumn: 1,
+          language: 'typescript',
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+
+      const invRes1 = await app.inject({
+        method: 'POST',
+        url: `/api/v1/repositories/${fxA.repo.id}/investigations`,
+        payload: {
+          idempotencyKey: 'lifecycle-1',
+          revisionId: fxA.rev.id,
+          indexId: fxA.index.id,
+          generationId: fxA.gen1Completed.id,
+          generation: 1,
+          bugReport: 'Auth crash',
+          symptoms: ['login failed'],
+        },
+      });
+      const invRes2 = await app.inject({
+        method: 'POST',
+        url: `/api/v1/repositories/${fxB.repo.id}/investigations`,
+        payload: {
+          idempotencyKey: 'lifecycle-2',
+          revisionId: fxB.rev.id,
+          indexId: fxB.index.id,
+          generationId: fxB.gen1Completed.id,
+          generation: 1,
+          bugReport: 'Other crash',
+          symptoms: ['other failed'],
+        },
+      });
+      expect(invRes1.statusCode).toBe(201);
+      expect(invRes2.statusCode).toBe(201);
+      const inv1 = invRes1.json().investigation;
+      const inv2 = invRes2.json().investigation;
+
+      // 1. Lifecycle trigger rejects QUEUED -> COMPLETED directly and RUNNING without claimToken
+      await expect(
+        prisma.investigation.update({
+          where: { id: inv1.id },
+          data: { status: 'COMPLETED', queuedOutboxEventId: null, completedAt: new Date() },
+        }),
+      ).rejects.toThrow(/transition/i);
+
+      await expect(
+        prisma.$executeRaw`
+          UPDATE investigations
+          SET status = 'RUNNING'::"InvestigationStatus",
+              queued_outbox_event_id = NULL,
+              attempt_count = 1,
+              started_at = NOW()
+          WHERE id = ${inv1.id}
+        `,
+      ).rejects.toThrow(/RUNNING|claim/i);
+
+      // 2. Legal QUEUED -> RUNNING -> QUEUED (retry) -> RUNNING -> COMPLETED
+      await prisma.investigation.update({
+        where: { id: inv1.id },
+        data: {
+          status: 'RUNNING',
+          queuedOutboxEventId: null,
+          claimToken: 'claim-1',
+          leaseExpiresAt: new Date(Date.now() + 60_000),
+          attemptCount: 1,
+          startedAt: new Date(),
+        },
+      });
+
+      const retryEvt = randomUUID();
+      await prisma.investigation.update({
+        where: { id: inv1.id },
+        data: {
+          status: 'QUEUED',
+          queuedOutboxEventId: retryEvt,
+          claimToken: null,
+          leaseExpiresAt: null,
+        },
+      });
+
+      await prisma.investigation.update({
+        where: { id: inv1.id },
+        data: {
+          status: 'RUNNING',
+          queuedOutboxEventId: null,
+          claimToken: 'claim-2',
+          leaseExpiresAt: new Date(Date.now() + 60_000),
+          attemptCount: 2,
+        },
+      });
+
+      // Localization FKs & duplicate prevention
+      const symLocKey = computeInvestigationLocalizationKey({
+        symptomId: inv1.symptoms[0].id,
+        matchKind: 'EXACT_SYMBOL',
+        filePath: 'src/auth.ts',
+        symbolId: symId,
+        startLine: 10,
+        startColumn: 1,
+      });
+      const nullSymLocKey = computeInvestigationLocalizationKey({
+        symptomId: inv1.symptoms[0].id,
+        matchKind: 'EXACT_PATH',
+        filePath: 'src/auth.ts',
+        symbolId: null,
+        startLine: null,
+        startColumn: null,
+      });
+
+      await prisma.investigationLocalization.create({
+        data: {
+          investigationId: inv1.id,
+          symptomId: inv1.symptoms[0].id,
+          indexId: fxA.index.id,
+          generation: 1,
+          symbolId: symId,
+          localizationKey: symLocKey,
+          filePath: 'src/auth.ts',
+          startLine: 10,
+          startColumn: 1,
+          matchKind: 'EXACT_SYMBOL',
+          score: 100,
+          matchedToken: 'login',
+        },
+      });
+      await prisma.investigationLocalization.create({
+        data: {
+          investigationId: inv1.id,
+          symptomId: inv1.symptoms[0].id,
+          indexId: fxA.index.id,
+          generation: 1,
+          symbolId: null,
+          localizationKey: nullSymLocKey,
+          filePath: 'src/auth.ts',
+          startLine: null,
+          startColumn: null,
+          matchKind: 'EXACT_PATH',
+          score: 80,
+          matchedToken: 'src/auth.ts',
+        },
+      });
+
+      // Duplicate localizationKey rejected for both non-null and null symbolId
+      await expect(
+        prisma.investigationLocalization.create({
+          data: {
+            investigationId: inv1.id,
+            symptomId: inv1.symptoms[0].id,
+            indexId: fxA.index.id,
+            generation: 1,
+            symbolId: null,
+            localizationKey: nullSymLocKey,
+            filePath: 'src/auth.ts',
+            matchKind: 'EXACT_PATH',
+            score: 80,
+            matchedToken: 'src/auth.ts',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // Cross-investigation symptomId rejected by composite FK
+      await expect(
+        prisma.investigationLocalization.create({
+          data: {
+            investigationId: inv1.id,
+            symptomId: inv2.symptoms[0].id,
+            indexId: fxA.index.id,
+            generation: 1,
+            symbolId: null,
+            localizationKey: 'b'.repeat(64),
+            filePath: 'src/auth.ts',
+            matchKind: 'EXACT_PATH',
+            score: 50,
+            matchedToken: 'src/auth.ts',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // Non-existent symbolId in pinned generation rejected by composite FK
+      await expect(
+        prisma.investigationLocalization.create({
+          data: {
+            investigationId: inv1.id,
+            symptomId: inv1.symptoms[0].id,
+            indexId: fxA.index.id,
+            generation: 1,
+            symbolId: '0'.repeat(64),
+            localizationKey: 'c'.repeat(64),
+            filePath: 'src/auth.ts',
+            matchKind: 'EXACT_SYMBOL',
+            score: 50,
+            matchedToken: 'missing',
+          },
+        }),
+      ).rejects.toThrow();
+
+      // Complete inv1 and verify terminal immutability
+      await prisma.investigation.update({
+        where: { id: inv1.id },
+        data: {
+          status: 'COMPLETED',
+          claimToken: null,
+          leaseExpiresAt: null,
+          completedAt: new Date(),
+          durationMs: 25,
+        },
+      });
+      await expect(
+        prisma.investigation.update({
+          where: { id: inv1.id },
+          data: { bugReport: 'Mutated after COMPLETED' },
+        }),
+      ).rejects.toThrow(/immutable/i);
+    } finally {
+      await app.close();
+      await prisma.investigation.deleteMany({
+        where: { repositoryId: { in: [fxA.repo.id, fxB.repo.id] } },
+      });
+      await prisma.repositorySymbol.deleteMany({ where: { indexId: fxA.index.id } });
+      await deleteTestRepositories(prisma, [fxA.repo.id, fxB.repo.id]);
+    }
+  });
 });

@@ -123,6 +123,14 @@ enum InvestigationStatus {
   CANCELLED
 }
 
+enum LocalizationMatchKind {
+  FILE_LINE_HIT
+  EXACT_PATH
+  PATH_SUFFIX
+  QUALIFIED_NAME
+  EXACT_SYMBOL
+}
+
 enum IndexBatchStatus {
   COMPLETED
 }
@@ -456,9 +464,10 @@ model RepositorySymbol {
   language           SupportedSourceLanguage
   syntaxSource       SyntaxSource              @map("syntax_source")
   semanticSource     SemanticSource?           @map("semantic_source")
-  createdAt          DateTime                  @default(now()) @map("created_at")
-  outgoingEdges      RepositorySymbolEdge[]    @relation("SymbolEdgeSource")
-  incomingEdges      RepositorySymbolEdge[]    @relation("SymbolEdgeTarget")
+  createdAt          DateTime                    @default(now()) @map("created_at")
+  outgoingEdges      RepositorySymbolEdge[]      @relation("SymbolEdgeSource")
+  incomingEdges      RepositorySymbolEdge[]      @relation("SymbolEdgeTarget")
+  localizations      InvestigationLocalization[]
 
   @@unique([indexId, generation, symbolId])
   @@index([indexId, generation, filePath])
@@ -667,39 +676,80 @@ model RepositoryInventoryFile {
 
 /// User-submitted engineering investigation permanently pinned to a COMPLETED + RETAINED RepositoryIndexGeneration.
 model Investigation {
-  id               String                    @id @default(uuid())
-  repositoryId     String                    @map("repository_id")
-  repository       Repository                @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  revisionId       String                    @map("revision_id")
-  revision         RepositoryRevision        @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
-  indexId          String                    @map("index_id")
-  index            RepositoryIndex           @relation(fields: [indexId, revisionId], references: [id, revisionId], onDelete: Cascade)
-  generationId     String                    @map("generation_id")
-  generation       Int
-  generationRecord RepositoryIndexGeneration @relation(fields: [generationId, indexId, generation, revisionId], references: [id, indexId, generation, revisionId], onDelete: Restrict, onUpdate: NoAction)
-  idempotencyKey   String                    @map("idempotency_key")
-  requestDigest    String                    @map("request_digest") @db.VarChar(64)
-  bugReport        String                    @map("bug_report")
-  status           InvestigationStatus       @default(QUEUED)
-  createdAt        DateTime                  @default(now()) @map("created_at")
-  updatedAt        DateTime                  @updatedAt @map("updated_at")
-  symptoms         InvestigationSymptom[]
+  id                  String                      @id @default(uuid())
+  repositoryId        String                      @map("repository_id")
+  repository          Repository                  @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  revisionId          String                      @map("revision_id")
+  revision            RepositoryRevision          @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+  indexId             String                      @map("index_id")
+  index               RepositoryIndex             @relation(fields: [indexId, revisionId], references: [id, revisionId], onDelete: Cascade)
+  generationId        String                      @map("generation_id")
+  generation          Int
+  generationRecord    RepositoryIndexGeneration   @relation(fields: [generationId, indexId, generation, revisionId], references: [id, indexId, generation, revisionId], onDelete: Restrict, onUpdate: NoAction)
+  idempotencyKey      String                      @map("idempotency_key")
+  requestDigest       String                      @map("request_digest") @db.VarChar(64)
+  bugReport           String                      @map("bug_report")
+  status              InvestigationStatus         @default(QUEUED)
+  attemptCount        Int                         @default(0) @map("attempt_count")
+  claimToken          String?                     @map("claim_token")
+  leaseExpiresAt      DateTime?                   @map("lease_expires_at")
+  queuedOutboxEventId String?                     @map("queued_outbox_event_id")
+  errorCode           String?                     @map("error_code")
+  errorMessage        String?                     @map("error_message")
+  startedAt           DateTime?                   @map("started_at")
+  completedAt         DateTime?                   @map("completed_at")
+  durationMs          Int?                        @map("duration_ms")
+  createdAt           DateTime                    @default(now()) @map("created_at")
+  updatedAt           DateTime                    @updatedAt @map("updated_at")
+  symptoms            InvestigationSymptom[]
+  localizations       InvestigationLocalization[]
 
   @@unique([repositoryId, idempotencyKey])
+  @@unique([id, indexId, generation])
   @@index([generationId])
   @@index([repositoryId, createdAt])
+  @@index([status, leaseExpiresAt])
   @@map("investigations")
 }
 
 /// Ordered user-submitted symptom description belonging to an Investigation.
 model InvestigationSymptom {
-  id              String        @id @default(uuid())
-  investigationId String        @map("investigation_id")
-  investigation   Investigation @relation(fields: [investigationId], references: [id], onDelete: Cascade)
+  id              String                      @id @default(uuid())
+  investigationId String                      @map("investigation_id")
+  investigation   Investigation               @relation(fields: [investigationId], references: [id], onDelete: Cascade)
   ordinal         Int
   description     String
-  createdAt       DateTime      @default(now()) @map("created_at")
+  createdAt       DateTime                    @default(now()) @map("created_at")
+  localizations   InvestigationLocalization[]
 
+  @@unique([investigationId, id])
   @@unique([investigationId, ordinal])
   @@map("investigation_symptoms")
+}
+
+/// Deterministic symptom localization candidate scoped to an Investigation's pinned generation.
+model InvestigationLocalization {
+  id              String                @id @default(uuid())
+  investigationId String                @map("investigation_id")
+  symptomId       String                @map("symptom_id")
+  indexId         String                @map("index_id")
+  generation      Int
+  investigation   Investigation         @relation(fields: [investigationId, indexId, generation], references: [id, indexId, generation], onDelete: Cascade)
+  symptom         InvestigationSymptom  @relation(fields: [investigationId, symptomId], references: [investigationId, id], onDelete: Cascade)
+  symbolId        String?               @map("symbol_id") @db.VarChar(64)
+  symbol          RepositorySymbol?     @relation(fields: [indexId, generation, symbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  localizationKey String                @map("localization_key") @db.VarChar(64)
+  filePath        String                @map("file_path")
+  startLine       Int?                  @map("start_line")
+  startColumn     Int?                  @map("start_column")
+  matchKind       LocalizationMatchKind @map("match_kind")
+  score           Int
+  matchedToken    String                @map("matched_token")
+  createdAt       DateTime              @default(now()) @map("created_at")
+
+  @@unique([investigationId, localizationKey])
+  @@index([investigationId, score])
+  @@index([symptomId, score])
+  @@index([indexId, generation, symbolId])
+  @@map("investigation_localizations")
 }

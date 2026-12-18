@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   computeInvestigationRequestDigest,
   type CreateInvestigationRequest,
@@ -221,6 +222,7 @@ export async function createInvestigation(
         );
       }
 
+      const outboxEventId = randomUUID();
       const createdInvestigation = await tx.investigation.create({
         data: {
           repositoryId: input.repositoryId,
@@ -232,6 +234,7 @@ export async function createInvestigation(
           requestDigest,
           bugReport: input.bugReport,
           status: 'QUEUED',
+          queuedOutboxEventId: outboxEventId,
           symptoms: {
             create: input.symptoms.map((description, ordinal) => ({
               ordinal,
@@ -256,6 +259,7 @@ export async function createInvestigation(
 
       const outboxEvent = await tx.outboxEvent.create({
         data: {
+          id: outboxEventId,
           eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
           aggregateType: 'Investigation',
           aggregateId: createdInvestigation.id,
