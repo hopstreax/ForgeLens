@@ -712,6 +712,7 @@ model Investigation {
   bugReport           String                      @map("bug_report")
   status              InvestigationStatus         @default(QUEUED)
   attemptCount        Int                         @default(0) @map("attempt_count")
+  shutdownRequeueCount Int                        @default(0) @map("shutdown_requeue_count")
   claimToken          String?                     @map("claim_token")
   leaseExpiresAt      DateTime?                   @map("lease_expires_at")
   queuedOutboxEventId String?                     @map("queued_outbox_event_id")

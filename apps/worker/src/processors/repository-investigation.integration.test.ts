@@ -512,7 +512,6 @@ describe('repository-investigation lifecycle & persistence PostgreSQL integratio
       logger,
       {
         shutdownSignal: shutdownCtrl.signal,
-        config: { maxExecutionAttempts: 1 },
         deps: {
           localize: async (_l, _i, opts) => {
             shutdownCtrl.abort();
@@ -593,5 +592,260 @@ describe('repository-investigation lifecycle & persistence PostgreSQL integratio
     });
     expect(rbInv.status).toBe('FAILED');
     expect(rbInv.localizations).toHaveLength(0);
+  });
+
+  it('enforces bounded shutdown requeues across attempts 1..3, blocks attempt 4, and enforces maxShutdownRequeues', async () => {
+    const f = await seedInvestigationFixture('verifySignature');
+    const basePayload = {
+      schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+      investigationId: f.investigationId,
+      repositoryId: f.repoId,
+      revisionId: f.revId,
+      indexId: f.indexId,
+      generationId: f.genId,
+      generation: 1,
+    };
+
+    const runShutdownAttempt = async (evtId: string) => {
+      const ctrl = new AbortController();
+      return processRepositoryInvestigation(
+        { id: `shut-${evtId}`, data: { ...basePayload, outboxEventId: evtId } },
+        prisma,
+        logger,
+        {
+          shutdownSignal: ctrl.signal,
+          deps: {
+            localize: async () => {
+              ctrl.abort();
+              throw new Error('shutdown');
+            },
+          },
+        },
+      );
+    };
+
+    // Attempt 1 shutdown -> increments shutdownRequeueCount (0 -> 1), keeps attemptCount = 1, requeues
+    const s1 = await runShutdownAttempt(f.outboxEventId);
+    expect(s1).toEqual({ status: 'requeued', reason: 'INVESTIGATION_WORKER_SHUTDOWN' });
+    const after1 = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f.investigationId },
+    });
+    expect(after1.attemptCount).toBe(1);
+    expect(after1.shutdownRequeueCount).toBe(1);
+    expect(after1.status).toBe('QUEUED');
+    const evt2 = after1.queuedOutboxEventId!;
+
+    // Stale event evt1 rejected by dispatcher & processor (only evt2 is enqueued)
+    const invAddSpy = vi.fn().mockResolvedValue({ id: 'dispatched' });
+    await dispatchOutboxBatch(
+      createPrismaOutboxStore(prisma),
+      { ingestion: { add: vi.fn() }, investigation: { add: invAddSpy } },
+      logger,
+    );
+    const dispatchedEvtIds = invAddSpy.mock.calls.map((c) => c[1].outboxEventId);
+    expect(dispatchedEvtIds).toContain(evt2);
+    expect(dispatchedEvtIds).not.toContain(f.outboxEventId);
+    const staleClaim = await processRepositoryInvestigation(
+      { id: 'stale', data: { ...basePayload, outboxEventId: f.outboxEventId } },
+      prisma,
+      logger,
+    );
+    expect(staleClaim).toEqual({ status: 'skipped', reason: 'stale_outbox_event' });
+
+    // Attempt 2 shutdown -> increments shutdownRequeueCount (1 -> 2), attemptCount = 2, requeues
+    const s2 = await runShutdownAttempt(evt2);
+    expect(s2).toEqual({ status: 'requeued', reason: 'INVESTIGATION_WORKER_SHUTDOWN' });
+    const after2 = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f.investigationId },
+    });
+    expect(after2.attemptCount).toBe(2);
+    expect(after2.shutdownRequeueCount).toBe(2);
+    const evt3 = after2.queuedOutboxEventId!;
+
+    // Attempt 3 shutdown -> attemptCount === 3, does NOT permit attempt 4; transitions to FAILED
+    const s3 = await runShutdownAttempt(evt3);
+    expect(s3).toEqual({ status: 'failed', reason: 'WORKER_SHUTDOWN_LIMIT_EXCEEDED' });
+    const after3 = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f.investigationId },
+    });
+    expect(after3.status).toBe('FAILED');
+    expect(after3.attemptCount).toBe(3);
+    expect(after3.shutdownRequeueCount).toBe(2);
+    expect(after3.queuedOutboxEventId).toBeNull();
+    expect(after3.errorCode).toBe('WORKER_SHUTDOWN_LIMIT_EXCEEDED');
+
+    // No extra outbox event was created on terminal failure
+    const outboxCount = await prisma.outboxEvent.count({
+      where: { aggregateType: 'Investigation', aggregateId: f.investigationId },
+    });
+    expect(outboxCount).toBe(3);
+
+    // Separate test: repeated shutdowns with maxExecutionAttempts=5 and maxShutdownRequeues=3
+    const f2 = await seedInvestigationFixture('verifySignature');
+    let nextEvt: string = f2.outboxEventId;
+    for (let i = 1; i <= 3; i += 1) {
+      const ctrl = new AbortController();
+      const res = await processRepositoryInvestigation(
+        {
+          id: `rep-${i}`,
+          data: {
+            schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+            investigationId: f2.investigationId,
+            repositoryId: f2.repoId,
+            revisionId: f2.revId,
+            indexId: f2.indexId,
+            generationId: f2.genId,
+            generation: 1,
+            outboxEventId: nextEvt,
+          },
+        },
+        prisma,
+        logger,
+        {
+          shutdownSignal: ctrl.signal,
+          config: { maxExecutionAttempts: 5, maxShutdownRequeues: 3 },
+          deps: {
+            localize: async () => {
+              ctrl.abort();
+              throw new Error('shutdown');
+            },
+          },
+        },
+      );
+      expect(res).toEqual({ status: 'requeued', reason: 'INVESTIGATION_WORKER_SHUTDOWN' });
+      const row = await prisma.investigation.findUniqueOrThrow({
+        where: { id: f2.investigationId },
+      });
+      expect(row.shutdownRequeueCount).toBe(i);
+      nextEvt = row.queuedOutboxEventId!;
+    }
+
+    const ctrl4 = new AbortController();
+    const res4 = await processRepositoryInvestigation(
+      {
+        id: 'rep-4',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f2.investigationId,
+          repositoryId: f2.repoId,
+          revisionId: f2.revId,
+          indexId: f2.indexId,
+          generationId: f2.genId,
+          generation: 1,
+          outboxEventId: nextEvt,
+        },
+      },
+      prisma,
+      logger,
+      {
+        shutdownSignal: ctrl4.signal,
+        config: { maxExecutionAttempts: 5, maxShutdownRequeues: 3 },
+        deps: {
+          localize: async () => {
+            ctrl4.abort();
+            throw new Error('shutdown');
+          },
+        },
+      },
+    );
+    expect(res4).toEqual({ status: 'failed', reason: 'WORKER_SHUTDOWN_LIMIT_EXCEEDED' });
+    const f2Final = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f2.investigationId },
+    });
+    expect(f2Final.status).toBe('FAILED');
+    expect(f2Final.shutdownRequeueCount).toBe(3);
+  });
+
+  it('refuses claim when attemptCount >= maxExecutionAttempts, fails expired lease at max attempt, and serializes concurrent shutdown vs recovery', async () => {
+    // 1. Claim guard at attemptCount = 3
+    const f1 = await seedInvestigationFixture('verifySignature');
+    await prisma.investigation.update({
+      where: { id: f1.investigationId },
+      data: { attemptCount: 3 },
+    });
+    const claimBlocked = await processRepositoryInvestigation(
+      {
+        id: 'blocked-4',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f1.investigationId,
+          repositoryId: f1.repoId,
+          revisionId: f1.revId,
+          indexId: f1.indexId,
+          generationId: f1.genId,
+          generation: 1,
+          outboxEventId: f1.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+    );
+    expect(claimBlocked).toEqual({ status: 'skipped', reason: 'max_attempts_reached' });
+    const f1After = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f1.investigationId },
+    });
+    expect(f1After.attemptCount).toBe(3);
+    expect(f1After.status).toBe('QUEUED');
+
+    // 2. Lease recovery at attemptCount = 3 -> FAILED
+    await prisma.investigation.update({
+      where: { id: f1.investigationId },
+      data: {
+        status: 'RUNNING',
+        queuedOutboxEventId: null,
+        claimToken: 'exp-3',
+        leaseExpiresAt: new Date(Date.now() - 10_000),
+        startedAt: new Date(),
+      },
+    });
+    const recFailed = await recoverExpiredInvestigations(prisma, logger);
+    expect(recFailed.some((r) => r.id === f1.investigationId && r.outcome === 'FAILED')).toBe(true);
+    const f1Failed = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f1.investigationId },
+    });
+    expect(f1Failed.status).toBe('FAILED');
+    expect(f1Failed.errorCode).toBe('WORKER_LEASE_EXPIRED');
+
+    // 3. Concurrent shutdown vs lease recovery cannot create duplicate outbox events
+    const f2 = await seedInvestigationFixture('verifySignature');
+    const shutCtrl = new AbortController();
+    const res = await processRepositoryInvestigation(
+      {
+        id: 'conc-shut',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f2.investigationId,
+          repositoryId: f2.repoId,
+          revisionId: f2.revId,
+          indexId: f2.indexId,
+          generationId: f2.genId,
+          generation: 1,
+          outboxEventId: f2.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        shutdownSignal: shutCtrl.signal,
+        deps: {
+          localize: async () => {
+            // Simulate lease expiry & recovery winning the race right before shutdown handler runs
+            await prisma.investigation.update({
+              where: { id: f2.investigationId },
+              data: { leaseExpiresAt: new Date(Date.now() - 5_000) },
+            });
+            await recoverExpiredInvestigations(prisma, logger);
+            shutCtrl.abort();
+            throw new Error('shutdown after recovery');
+          },
+        },
+      },
+    );
+    expect(res).toEqual({ status: 'skipped', reason: 'lease_lost' });
+    const f2OutboxCount = await prisma.outboxEvent.count({
+      where: { aggregateType: 'Investigation', aggregateId: f2.investigationId },
+    });
+    // Initial evt + 1 recovery evt = 2 (no duplicate from losing shutdown handler)
+    expect(f2OutboxCount).toBe(2);
   });
 });

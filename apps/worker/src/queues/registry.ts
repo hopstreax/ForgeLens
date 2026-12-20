@@ -114,11 +114,5 @@ export function registerWorkers(
     });
   }
 
-  return [
-    systemPingWorker,
-    ingestionWorker,
-    inventoryWorker,
-    indexingWorker,
-    investigationWorker,
-  ];
+  return [systemPingWorker, ingestionWorker, inventoryWorker, indexingWorker, investigationWorker];
 }

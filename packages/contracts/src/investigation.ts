@@ -12,6 +12,7 @@ export const MAX_INVESTIGATION_SYMPTOM_CHARS = 4_096;
 export const MAX_LOCALIZATIONS_PER_SYMPTOM = 20;
 export const MAX_LOCALIZATIONS_PER_INVESTIGATION = 100;
 export const MAX_INVESTIGATION_EXECUTION_ATTEMPTS = 3;
+export const MAX_INVESTIGATION_SHUTDOWN_REQUEUES = 3;
 
 export const InvestigationStatusSchema = z.enum([
   'QUEUED',
@@ -120,12 +121,7 @@ export const LocalizationMatchKindSchema = z.enum([
 ]);
 export type LocalizationMatchKind = z.infer<typeof LocalizationMatchKindSchema>;
 
-export const LocalizationOutcomeSchema = z.enum([
-  'EXACT',
-  'AMBIGUOUS',
-  'FILE_ONLY',
-  'UNLOCALIZED',
-]);
+export const LocalizationOutcomeSchema = z.enum(['EXACT', 'AMBIGUOUS', 'FILE_ONLY', 'UNLOCALIZED']);
 export type LocalizationOutcome = z.infer<typeof LocalizationOutcomeSchema>;
 
 export const LocalizationCertaintySchema = z.enum(['EXACT', 'AMBIGUOUS', 'FILE_ONLY']);

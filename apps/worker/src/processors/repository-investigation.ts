@@ -4,6 +4,7 @@ import {
   INVESTIGATION_CONTRACT_VERSION,
   InvestigationJobPayloadSchema,
   MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
+  MAX_INVESTIGATION_SHUTDOWN_REQUEUES,
   OUTBOX_EVENT_INVESTIGATION_REQUESTED,
   OutboxInvestigationRequestedPayloadSchema,
 } from '@forgelens/contracts';
@@ -25,6 +26,7 @@ export interface InvestigationWorkerConfig {
   leaseMs: number;
   localizationTimeoutMs: number;
   maxExecutionAttempts: number;
+  maxShutdownRequeues: number;
   budgets?: Partial<LocalizationBudgets>;
 }
 
@@ -32,6 +34,7 @@ export const DEFAULT_INVESTIGATION_WORKER_CONFIG: InvestigationWorkerConfig = {
   leaseMs: 60_000,
   localizationTimeoutMs: 60_000,
   maxExecutionAttempts: MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
+  maxShutdownRequeues: MAX_INVESTIGATION_SHUTDOWN_REQUEUES,
 };
 
 export interface ProcessInvestigationOutcome {
@@ -153,6 +156,7 @@ export async function processRepositoryInvestigation(
       AND index_id = ${payload.indexId}
       AND generation_id = ${payload.generationId}
       AND generation = ${payload.generation}
+      AND attempt_count < ${config.maxExecutionAttempts}
   `;
 
   if (claimedCount !== 1) {
@@ -162,10 +166,25 @@ export async function processRepositoryInvestigation(
         status: true,
         leaseExpiresAt: true,
         queuedOutboxEventId: true,
+        attemptCount: true,
       },
     });
 
-    if (latest && latest.status === 'RUNNING' && latest.leaseExpiresAt && latest.leaseExpiresAt >= now) {
+    if (
+      latest &&
+      latest.status === 'QUEUED' &&
+      latest.attemptCount >= config.maxExecutionAttempts
+    ) {
+      logger.warn(logCtx, 'Investigation already reached max execution attempts; refusing claim');
+      return { status: 'skipped', reason: 'max_attempts_reached' };
+    }
+
+    if (
+      latest &&
+      latest.status === 'RUNNING' &&
+      latest.leaseExpiresAt &&
+      latest.leaseExpiresAt >= now
+    ) {
       logger.warn(
         logCtx,
         'Investigation is actively RUNNING under an unexpired lease; refusing silent completion',
@@ -343,7 +362,11 @@ export async function processRepositoryInvestigation(
       },
     });
 
-    if (!investigation || investigation.status !== 'RUNNING' || investigation.claimToken !== claimToken) {
+    if (
+      !investigation ||
+      investigation.status !== 'RUNNING' ||
+      investigation.claimToken !== claimToken
+    ) {
       throw new InvestigationFenceLostError();
     }
 
@@ -521,7 +544,7 @@ export async function processRepositoryInvestigation(
 
     const current = await prisma.investigation.findUnique({
       where: { id: payload.investigationId },
-      select: { status: true, claimToken: true, attemptCount: true },
+      select: { status: true, claimToken: true, attemptCount: true, shutdownRequeueCount: true },
     });
 
     if (!current || current.status !== 'RUNNING' || current.claimToken !== claimToken) {
@@ -560,8 +583,17 @@ export async function processRepositoryInvestigation(
     ).slice(0, 500);
 
     const maxAttempts = config.maxExecutionAttempts;
+    const maxShutdownRequeues = config.maxShutdownRequeues;
+    const shutdownLimitExhausted =
+      isShutdown &&
+      (current.shutdownRequeueCount >= maxShutdownRequeues || current.attemptCount >= maxAttempts);
+
+    const effectiveErrorCode = shutdownLimitExhausted
+      ? 'WORKER_SHUTDOWN_LIMIT_EXCEEDED'
+      : errorCode;
+
     const isFinalAttempt =
-      !isShutdown && (isCancelled || !isRetryable || current.attemptCount >= maxAttempts);
+      isCancelled || shutdownLimitExhausted || !isRetryable || current.attemptCount >= maxAttempts;
 
     const nextStatus = isCancelled ? 'CANCELLED' : isFinalAttempt ? 'FAILED' : 'QUEUED';
     const durationMs = Math.max(0, Date.now() - startedMs);
@@ -569,23 +601,42 @@ export async function processRepositoryInvestigation(
     if (nextStatus === 'QUEUED') {
       const nextOutboxEventId = randomUUID();
       const requeued = await prisma.$transaction(async (tx) => {
-        const updated = await tx.investigation.updateMany({
-          where: {
-            id: payload.investigationId,
-            status: 'RUNNING',
-            claimToken,
-          },
-          data: {
-            status: 'QUEUED',
-            claimToken: null,
-            leaseExpiresAt: null,
-            queuedOutboxEventId: nextOutboxEventId,
-            durationMs,
-            errorCode,
-            errorMessage: message,
-          },
-        });
-        if (updated.count !== 1) {
+        const affected = isShutdown
+          ? await tx.$executeRaw`
+              UPDATE investigations
+              SET
+                status = 'QUEUED',
+                claim_token = NULL,
+                lease_expires_at = NULL,
+                queued_outbox_event_id = ${nextOutboxEventId},
+                shutdown_requeue_count = shutdown_requeue_count + 1,
+                duration_ms = ${durationMs},
+                error_code = ${effectiveErrorCode},
+                error_message = ${message},
+                updated_at = NOW()
+              WHERE id = ${payload.investigationId}
+                AND status = 'RUNNING'
+                AND claim_token = ${claimToken}
+                AND attempt_count < ${maxAttempts}
+                AND shutdown_requeue_count < ${maxShutdownRequeues}
+            `
+          : await tx.$executeRaw`
+              UPDATE investigations
+              SET
+                status = 'QUEUED',
+                claim_token = NULL,
+                lease_expires_at = NULL,
+                queued_outbox_event_id = ${nextOutboxEventId},
+                duration_ms = ${durationMs},
+                error_code = ${effectiveErrorCode},
+                error_message = ${message},
+                updated_at = NOW()
+              WHERE id = ${payload.investigationId}
+                AND status = 'RUNNING'
+                AND claim_token = ${claimToken}
+                AND attempt_count < ${maxAttempts}
+            `;
+        if (affected !== 1) {
           return false;
         }
         await tx.outboxEvent.create({
@@ -617,16 +668,18 @@ export async function processRepositoryInvestigation(
       logger.warn(
         {
           ...logCtx,
-          errorCode,
+          errorCode: effectiveErrorCode,
           attemptCount: current.attemptCount,
+          shutdownRequeueCount: current.shutdownRequeueCount + (isShutdown ? 1 : 0),
           maxAttempts,
+          maxShutdownRequeues,
           isShutdown,
           nextOutboxEventId,
           err: message,
         },
         'Requeued investigation for retry via transactional outbox',
       );
-      return { status: 'requeued', reason: errorCode };
+      return { status: 'requeued', reason: effectiveErrorCode };
     }
 
     const updated = await prisma.investigation.updateMany({
@@ -642,7 +695,7 @@ export async function processRepositoryInvestigation(
         queuedOutboxEventId: null,
         completedAt: new Date(),
         durationMs,
-        errorCode,
+        errorCode: effectiveErrorCode,
         errorMessage: message,
       },
     });
@@ -656,9 +709,11 @@ export async function processRepositoryInvestigation(
       {
         ...logCtx,
         nextStatus,
-        errorCode,
+        errorCode: effectiveErrorCode,
         attemptCount: current.attemptCount,
+        shutdownRequeueCount: current.shutdownRequeueCount,
         maxAttempts,
+        maxShutdownRequeues,
         err: message,
       },
       `Investigation transitioned to terminal ${nextStatus}`,
@@ -666,7 +721,7 @@ export async function processRepositoryInvestigation(
 
     return {
       status: nextStatus === 'CANCELLED' ? 'cancelled' : 'failed',
-      reason: errorCode,
+      reason: effectiveErrorCode,
     };
   }
 }

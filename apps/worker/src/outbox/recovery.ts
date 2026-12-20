@@ -405,8 +405,7 @@ export async function recoverExpiredInvestigations(
   options: { batchSize?: number; maxExecutionAttempts?: number } = {},
 ): Promise<RecoveredInvestigationRow[]> {
   const batchSize = options.batchSize ?? 10;
-  const maxExecutionAttempts =
-    options.maxExecutionAttempts ?? MAX_INVESTIGATION_EXECUTION_ATTEMPTS;
+  const maxExecutionAttempts = options.maxExecutionAttempts ?? MAX_INVESTIGATION_EXECUTION_ATTEMPTS;
 
   const recovered = await prisma.$transaction(async (tx) => {
     const expiredRows = await tx.$queryRaw<

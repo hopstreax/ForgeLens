@@ -4,6 +4,7 @@ import { WorkerEnvSchema, parseEnv } from '@forgelens/config';
 import {
   INVESTIGATION_QUEUE,
   MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
+  MAX_INVESTIGATION_SHUTDOWN_REQUEUES,
   REPOSITORY_INDEXING_QUEUE,
   REPOSITORY_INGESTION_QUEUE,
   REPOSITORY_INVENTORY_QUEUE,
@@ -122,6 +123,7 @@ async function main(): Promise<void> {
       leaseMs: env.WORKER_LEASE_MS,
       localizationTimeoutMs: 60_000,
       maxExecutionAttempts: MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
+      maxShutdownRequeues: MAX_INVESTIGATION_SHUTDOWN_REQUEUES,
     },
   );
   outboxDispatcher.start();
