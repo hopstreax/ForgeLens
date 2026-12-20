@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { Queue } from 'bullmq';
 import {
+  InvestigationJobPayloadSchema,
   OUTBOX_EVENT_INDEXING_REQUESTED,
   OUTBOX_EVENT_INGESTION_REQUESTED,
   OUTBOX_EVENT_INVENTORY_REQUESTED,
+  OUTBOX_EVENT_INVESTIGATION_REQUESTED,
   OutboxIndexingRequestedPayloadSchema,
   OutboxIngestionRequestedPayloadSchema,
   OutboxInventoryRequestedPayloadSchema,
+  OutboxInvestigationRequestedPayloadSchema,
   RepositoryIndexingJobPayloadSchema,
   RepositoryIngestionJobPayloadSchema,
   RepositoryInventoryJobPayloadSchema,
@@ -61,12 +64,21 @@ export interface OutboxStore {
     generation: number;
     outboxEventId: string;
   }): Promise<boolean>;
+  /** Optional check to prevent stale investigation outbox events from enqueuing superseded retries. */
+  isInvestigationCurrent?(input: {
+    investigationId: string;
+    indexId: string;
+    generationId: string;
+    generation: number;
+    outboxEventId: string;
+  }): Promise<boolean>;
 }
 
 export const SUPPORTED_OUTBOX_EVENT_TYPES = [
   OUTBOX_EVENT_INGESTION_REQUESTED,
   OUTBOX_EVENT_INVENTORY_REQUESTED,
   OUTBOX_EVENT_INDEXING_REQUESTED,
+  OUTBOX_EVENT_INVESTIGATION_REQUESTED,
 ] as const;
 
 export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
@@ -98,7 +110,8 @@ export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
           AND event_type IN (
             ${OUTBOX_EVENT_INGESTION_REQUESTED},
             ${OUTBOX_EVENT_INVENTORY_REQUESTED},
-            ${OUTBOX_EVENT_INDEXING_REQUESTED}
+            ${OUTBOX_EVENT_INDEXING_REQUESTED},
+            ${OUTBOX_EVENT_INVESTIGATION_REQUESTED}
           )
           AND available_at <= NOW()
           ORDER BY created_at ASC
@@ -188,6 +201,29 @@ export function createPrismaOutboxStore(prisma: PrismaClient): OutboxStore {
         row.queuedOutboxEventId === input.outboxEventId
       );
     },
+
+    async isInvestigationCurrent(input) {
+      const row = await prisma.investigation.findUnique({
+        where: { id: input.investigationId },
+        select: {
+          indexId: true,
+          generationId: true,
+          generation: true,
+          status: true,
+          queuedOutboxEventId: true,
+        },
+      });
+      if (!row) {
+        return false;
+      }
+      return (
+        row.indexId === input.indexId &&
+        row.generationId === input.generationId &&
+        row.generation === input.generation &&
+        row.status === 'QUEUED' &&
+        row.queuedOutboxEventId === input.outboxEventId
+      );
+    },
   };
 }
 
@@ -203,12 +239,17 @@ export function buildIndexingJobId(generationId: string, outboxEventId: string):
   return `index-${generationId}-evt-${outboxEventId}`;
 }
 
+export function buildInvestigationJobId(investigationId: string, outboxEventId: string): string {
+  return `investigation-${investigationId}-evt-${outboxEventId}`;
+}
+
 export type OutboxQueues =
   | Pick<Queue, 'add'>
   | {
       ingestion: Pick<Queue, 'add'>;
       inventory?: Pick<Queue, 'add'>;
       indexing?: Pick<Queue, 'add'>;
+      investigation?: Pick<Queue, 'add'>;
     };
 
 export function computeOutboxBackoffMs(attemptCount: number): number {
@@ -229,6 +270,7 @@ export async function dispatchOutboxBatch(
   const ingestionQueue = 'add' in queues ? queues : queues.ingestion;
   const inventoryQueue = 'add' in queues ? queues : (queues.inventory ?? queues.ingestion);
   const indexingQueue = 'add' in queues ? queues : (queues.indexing ?? queues.ingestion);
+  const investigationQueue = 'add' in queues ? queues : (queues.investigation ?? queues.ingestion);
 
   const events = await store.claimPending({ dispatcherId, batchSize, leaseSeconds });
   let published = 0;
@@ -303,6 +345,48 @@ export async function dispatchOutboxBatch(
         jobId = buildIndexingJobId(parsed.generationId, event.id);
 
         await indexingQueue.add(OUTBOX_EVENT_INDEXING_REQUESTED, jobPayload, {
+          jobId,
+          attempts: 1,
+          removeOnComplete: { count: 100 },
+          removeOnFail: { count: 100 },
+        });
+      } else if (event.eventType === OUTBOX_EVENT_INVESTIGATION_REQUESTED) {
+        const parsed = OutboxInvestigationRequestedPayloadSchema.parse(event.payload);
+        if (store.isInvestigationCurrent) {
+          const isCurrent = await store.isInvestigationCurrent({
+            investigationId: parsed.investigationId,
+            indexId: parsed.indexId,
+            generationId: parsed.generationId,
+            generation: parsed.generation,
+            outboxEventId: event.id,
+          });
+          if (!isCurrent) {
+            const finalized = await store.markPublished({
+              id: event.id,
+              claimToken: event.claimToken,
+            });
+            staleFenced += 1;
+            logger.warn(
+              {
+                eventId: event.id,
+                investigationId: parsed.investigationId,
+                indexId: parsed.indexId,
+                generationId: parsed.generationId,
+                generation: parsed.generation,
+                finalized,
+              },
+              'Skipped stale investigation outbox event without enqueuing BullMQ job',
+            );
+            continue;
+          }
+        }
+        const jobPayload = InvestigationJobPayloadSchema.parse({
+          ...parsed,
+          outboxEventId: event.id,
+        });
+        jobId = buildInvestigationJobId(parsed.investigationId, event.id);
+
+        await investigationQueue.add(OUTBOX_EVENT_INVESTIGATION_REQUESTED, jobPayload, {
           jobId,
           attempts: 1,
           removeOnComplete: { count: 100 },

@@ -2,12 +2,16 @@ import { randomUUID } from 'node:crypto';
 import {
   assertIngestionTransition,
   INDEXING_CONTRACT_VERSION,
+  INVESTIGATION_CONTRACT_VERSION,
+  MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
   OUTBOX_EVENT_INDEXING_REQUESTED,
   OUTBOX_EVENT_INGESTION_REQUESTED,
   OUTBOX_EVENT_INVENTORY_REQUESTED,
+  OUTBOX_EVENT_INVESTIGATION_REQUESTED,
   OutboxIndexingRequestedPayloadSchema,
   OutboxIngestionRequestedPayloadSchema,
   OutboxInventoryRequestedPayloadSchema,
+  OutboxInvestigationRequestedPayloadSchema,
   REPOSITORY_CONTRACT_VERSION,
 } from '@forgelens/contracts';
 import type { PrismaClient } from '@forgelens/database';
@@ -377,6 +381,152 @@ export async function recoverExpiredIndexes(
   return recovered;
 }
 
+export interface RecoveredInvestigationRow {
+  id: string;
+  repositoryId: string;
+  revisionId: string;
+  indexId: string;
+  generationId: string;
+  generation: number;
+  attemptCount: number;
+  outcome: 'QUEUED' | 'FAILED';
+  outboxEventId: string | null;
+}
+
+/**
+ * Atomically recovers expired RUNNING investigations using FOR UPDATE SKIP LOCKED:
+ * - If attemptCount < maxExecutionAttempts: transitions RUNNING -> QUEUED, clears claim/lease,
+ *   assigns a fresh queuedOutboxEventId, and inserts a new OutboxEvent in the same transaction.
+ * - If attemptCount >= maxExecutionAttempts: transitions RUNNING -> FAILED permanently.
+ */
+export async function recoverExpiredInvestigations(
+  prisma: PrismaClient,
+  logger: Logger,
+  options: { batchSize?: number; maxExecutionAttempts?: number } = {},
+): Promise<RecoveredInvestigationRow[]> {
+  const batchSize = options.batchSize ?? 10;
+  const maxExecutionAttempts =
+    options.maxExecutionAttempts ?? MAX_INVESTIGATION_EXECUTION_ATTEMPTS;
+
+  const recovered = await prisma.$transaction(async (tx) => {
+    const expiredRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        repositoryId: string;
+        revisionId: string;
+        indexId: string;
+        generationId: string;
+        generation: number;
+        attemptCount: number;
+      }>
+    >`
+      SELECT
+        id,
+        repository_id AS "repositoryId",
+        revision_id AS "revisionId",
+        index_id AS "indexId",
+        generation_id AS "generationId",
+        generation,
+        attempt_count AS "attemptCount"
+      FROM investigations
+      WHERE status = 'RUNNING'
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at < NOW()
+      ORDER BY lease_expires_at ASC
+      LIMIT ${batchSize}
+      FOR UPDATE SKIP LOCKED
+    `;
+
+    const results: RecoveredInvestigationRow[] = [];
+
+    for (const row of expiredRows) {
+      if (row.attemptCount < maxExecutionAttempts) {
+        const evtId = randomUUID();
+        await tx.$executeRaw`
+          UPDATE investigations
+          SET
+            status = 'QUEUED',
+            claim_token = NULL,
+            lease_expires_at = NULL,
+            queued_outbox_event_id = ${evtId},
+            error_code = 'WORKER_LEASE_EXPIRED',
+            error_message = 'Investigation worker lease expired before completion; recovered for retry',
+            updated_at = NOW()
+          WHERE id = ${row.id}
+            AND status = 'RUNNING'
+        `;
+
+        const payload = OutboxInvestigationRequestedPayloadSchema.parse({
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: row.id,
+          repositoryId: row.repositoryId,
+          revisionId: row.revisionId,
+          indexId: row.indexId,
+          generationId: row.generationId,
+          generation: row.generation,
+        });
+
+        await tx.outboxEvent.create({
+          data: {
+            id: evtId,
+            eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
+            aggregateType: 'Investigation',
+            aggregateId: row.id,
+            payload,
+            status: 'PENDING',
+          },
+        });
+
+        results.push({
+          ...row,
+          outcome: 'QUEUED',
+          outboxEventId: evtId,
+        });
+      } else {
+        await tx.$executeRaw`
+          UPDATE investigations
+          SET
+            status = 'FAILED',
+            claim_token = NULL,
+            lease_expires_at = NULL,
+            queued_outbox_event_id = NULL,
+            completed_at = NOW(),
+            error_code = 'WORKER_LEASE_EXPIRED',
+            error_message = 'Investigation worker lease expired after maximum execution attempts',
+            updated_at = NOW()
+          WHERE id = ${row.id}
+            AND status = 'RUNNING'
+        `;
+
+        results.push({
+          ...row,
+          outcome: 'FAILED',
+          outboxEventId: null,
+        });
+      }
+    }
+
+    return results;
+  });
+
+  if (recovered.length > 0) {
+    logger.warn(
+      {
+        count: recovered.length,
+        investigations: recovered.map((r) => ({
+          id: r.id,
+          attemptCount: r.attemptCount,
+          outcome: r.outcome,
+          outboxEventId: r.outboxEventId,
+        })),
+      },
+      'Recovered expired investigation leases',
+    );
+  }
+
+  return recovered;
+}
+
 export class LeaseRecoverySweeper {
   private readonly prisma: PrismaClient;
   private readonly logger: Logger;
@@ -431,6 +581,9 @@ export class LeaseRecoverySweeper {
           batchSize: this.batchSize,
         }),
         recoverExpiredIndexes(this.prisma, this.logger, {
+          batchSize: this.batchSize,
+        }),
+        recoverExpiredInvestigations(this.prisma, this.logger, {
           batchSize: this.batchSize,
         }),
         sweepStaleIndexGenerations(this.prisma, this.logger, {

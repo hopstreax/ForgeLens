@@ -120,6 +120,34 @@ export const LocalizationMatchKindSchema = z.enum([
 ]);
 export type LocalizationMatchKind = z.infer<typeof LocalizationMatchKindSchema>;
 
+export const LocalizationOutcomeSchema = z.enum([
+  'EXACT',
+  'AMBIGUOUS',
+  'FILE_ONLY',
+  'UNLOCALIZED',
+]);
+export type LocalizationOutcome = z.infer<typeof LocalizationOutcomeSchema>;
+
+export const LocalizationCertaintySchema = z.enum(['EXACT', 'AMBIGUOUS', 'FILE_ONLY']);
+export type LocalizationCertainty = z.infer<typeof LocalizationCertaintySchema>;
+
+export const LocalizationAmbiguityReasonSchema = z.enum([
+  'MULTIPLE_FILES_MATCH_SUFFIX',
+  'MULTIPLE_SYMBOLS_MATCH_QUALIFIED_NAME',
+  'MULTIPLE_SYMBOLS_MATCH_NAME',
+  'IDENTICAL_OR_OVERLAPPING_ENCLOSING_SYMBOLS',
+  'RETRIEVAL_BUDGET_EXHAUSTED',
+]);
+export type LocalizationAmbiguityReason = z.infer<typeof LocalizationAmbiguityReasonSchema>;
+
+export const LocalizationExhaustedBudgetSchema = z.enum([
+  'GLOBAL_ROUND_TRIP_BUDGET',
+  'GLOBAL_ROW_BUDGET',
+  'PER_GROUP_ROW_CAP',
+  'ANCESTOR_BUDGET_EXHAUSTED',
+]);
+export type LocalizationExhaustedBudget = z.infer<typeof LocalizationExhaustedBudgetSchema>;
+
 /**
  * Computes a deterministic 64-char SHA-256 localizationKey for an InvestigationLocalization
  * candidate, guaranteeing duplicate prevention uniformly whether symbolId/startLine are null or non-null.
@@ -160,6 +188,10 @@ export const InvestigationLocalizationDtoSchema = z.object({
   matchKind: LocalizationMatchKindSchema,
   score: z.number().int().min(0),
   matchedToken: z.string().min(1),
+  certainty: LocalizationCertaintySchema,
+  ambiguityReason: LocalizationAmbiguityReasonSchema.nullable(),
+  truncated: z.boolean(),
+  evidenceGroupIds: z.array(z.string().min(1)).min(1),
   createdAt: z.string().datetime(),
 });
 export type InvestigationLocalizationDto = z.infer<typeof InvestigationLocalizationDtoSchema>;
@@ -184,6 +216,9 @@ export const InvestigationDtoSchema = z.object({
   requestDigest: z.string().regex(/^[0-9a-f]{64}$/),
   bugReport: z.string(),
   status: InvestigationStatusSchema,
+  localizationOutcome: LocalizationOutcomeSchema.nullable(),
+  localizationTruncated: z.boolean(),
+  localizationExhaustedBudgets: z.array(LocalizationExhaustedBudgetSchema),
   symptoms: z.array(InvestigationSymptomDtoSchema),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),

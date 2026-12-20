@@ -131,6 +131,27 @@ enum LocalizationMatchKind {
   EXACT_SYMBOL
 }
 
+enum LocalizationOutcome {
+  EXACT
+  AMBIGUOUS
+  FILE_ONLY
+  UNLOCALIZED
+}
+
+enum LocalizationCertainty {
+  EXACT
+  AMBIGUOUS
+  FILE_ONLY
+}
+
+enum LocalizationAmbiguityReason {
+  MULTIPLE_FILES_MATCH_SUFFIX
+  MULTIPLE_SYMBOLS_MATCH_QUALIFIED_NAME
+  MULTIPLE_SYMBOLS_MATCH_NAME
+  IDENTICAL_OR_OVERLAPPING_ENCLOSING_SYMBOLS
+  RETRIEVAL_BUDGET_EXHAUSTED
+}
+
 enum IndexBatchStatus {
   COMPLETED
 }
@@ -694,9 +715,12 @@ model Investigation {
   claimToken          String?                     @map("claim_token")
   leaseExpiresAt      DateTime?                   @map("lease_expires_at")
   queuedOutboxEventId String?                     @map("queued_outbox_event_id")
-  errorCode           String?                     @map("error_code")
-  errorMessage        String?                     @map("error_message")
-  startedAt           DateTime?                   @map("started_at")
+  errorCode                        String?                     @map("error_code")
+  errorMessage                     String?                     @map("error_message")
+  localizationOutcome              LocalizationOutcome?        @map("localization_outcome")
+  localizationTruncated            Boolean                     @default(false) @map("localization_truncated")
+  localizationExhaustedBudgetsJson Json                        @default("[]") @map("localization_exhausted_budgets_json")
+  startedAt                        DateTime?                   @map("started_at")
   completedAt         DateTime?                   @map("completed_at")
   durationMs          Int?                        @map("duration_ms")
   createdAt           DateTime                    @default(now()) @map("created_at")
@@ -742,10 +766,14 @@ model InvestigationLocalization {
   filePath        String                @map("file_path")
   startLine       Int?                  @map("start_line")
   startColumn     Int?                  @map("start_column")
-  matchKind       LocalizationMatchKind @map("match_kind")
-  score           Int
-  matchedToken    String                @map("matched_token")
-  createdAt       DateTime              @default(now()) @map("created_at")
+  matchKind            LocalizationMatchKind        @map("match_kind")
+  score                Int
+  matchedToken         String                       @map("matched_token")
+  certainty            LocalizationCertainty
+  ambiguityReason      LocalizationAmbiguityReason? @map("ambiguity_reason")
+  truncated            Boolean                      @default(false)
+  evidenceGroupIdsJson Json                         @default("[]") @map("evidence_group_ids_json")
+  createdAt            DateTime                     @default(now()) @map("created_at")
 
   @@unique([investigationId, localizationKey])
   @@index([investigationId, score])

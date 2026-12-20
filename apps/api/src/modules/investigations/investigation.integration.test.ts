@@ -1025,6 +1025,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
           matchKind: 'EXACT_SYMBOL',
           score: 100,
           matchedToken: 'login',
+          certainty: 'EXACT',
+          evidenceGroupIdsJson: [`${inv1.symptoms[0].id}::SYMBOL_NAME::login`],
         },
       });
       await prisma.investigationLocalization.create({
@@ -1041,6 +1043,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
           matchKind: 'EXACT_PATH',
           score: 80,
           matchedToken: 'src/auth.ts',
+          certainty: 'FILE_ONLY',
+          evidenceGroupIdsJson: [`${inv1.symptoms[0].id}::PATH_TOKEN::src/auth.ts`],
         },
       });
 
@@ -1058,6 +1062,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
             matchKind: 'EXACT_PATH',
             score: 80,
             matchedToken: 'src/auth.ts',
+            certainty: 'FILE_ONLY',
+            evidenceGroupIdsJson: [`${inv1.symptoms[0].id}::PATH_TOKEN::src/auth.ts`],
           },
         }),
       ).rejects.toThrow();
@@ -1076,6 +1082,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
             matchKind: 'EXACT_PATH',
             score: 50,
             matchedToken: 'src/auth.ts',
+            certainty: 'FILE_ONLY',
+            evidenceGroupIdsJson: [`${inv2.symptoms[0].id}::PATH_TOKEN::src/auth.ts`],
           },
         }),
       ).rejects.toThrow();
@@ -1094,6 +1102,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
             matchKind: 'EXACT_SYMBOL',
             score: 50,
             matchedToken: 'missing',
+            certainty: 'EXACT',
+            evidenceGroupIdsJson: [`${inv1.symptoms[0].id}::SYMBOL_NAME::missing`],
           },
         }),
       ).rejects.toThrow();
@@ -1105,6 +1115,7 @@ describe('investigation domain & API PostgreSQL integration', () => {
           status: 'COMPLETED',
           claimToken: null,
           leaseExpiresAt: null,
+          localizationOutcome: 'EXACT',
           completedAt: new Date(),
           durationMs: 25,
         },

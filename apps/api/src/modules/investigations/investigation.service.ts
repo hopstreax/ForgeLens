@@ -5,6 +5,8 @@ import {
   INVESTIGATION_CONTRACT_VERSION,
   type InvestigationDto,
   type InvestigationStatus,
+  type LocalizationExhaustedBudget,
+  type LocalizationOutcome,
   OUTBOX_EVENT_INVESTIGATION_REQUESTED,
   OutboxInvestigationRequestedPayloadSchema,
 } from '@forgelens/contracts';
@@ -31,6 +33,9 @@ export interface InvestigationRecord {
   requestDigest: string;
   bugReport: string;
   status: InvestigationStatus;
+  localizationOutcome?: LocalizationOutcome | null;
+  localizationTruncated?: boolean;
+  localizationExhaustedBudgetsJson?: unknown;
   createdAt: Date;
   updatedAt: Date;
   symptoms: InvestigationSymptomRecord[];
@@ -74,6 +79,11 @@ export function toInvestigationDto(record: InvestigationRecord): InvestigationDt
     requestDigest: record.requestDigest,
     bugReport: record.bugReport,
     status: record.status,
+    localizationOutcome: record.localizationOutcome ?? null,
+    localizationTruncated: record.localizationTruncated ?? false,
+    localizationExhaustedBudgets: Array.isArray(record.localizationExhaustedBudgetsJson)
+      ? (record.localizationExhaustedBudgetsJson as LocalizationExhaustedBudget[])
+      : [],
     symptoms: [...record.symptoms]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((s) => ({

@@ -1,5 +1,6 @@
 import { Worker, type ConnectionOptions } from 'bullmq';
 import {
+  INVESTIGATION_QUEUE,
   REPOSITORY_INDEXING_QUEUE,
   REPOSITORY_INGESTION_QUEUE,
   REPOSITORY_INVENTORY_QUEUE,
@@ -17,6 +18,11 @@ import {
   type IngestionWorkerConfig,
   processRepositoryIngestion,
 } from '../processors/repository-ingestion.js';
+import {
+  DEFAULT_INVESTIGATION_WORKER_CONFIG,
+  type InvestigationWorkerConfig,
+  processRepositoryInvestigation,
+} from '../processors/repository-investigation.js';
 import {
   DEFAULT_INVENTORY_WORKER_CONFIG,
   type InventoryWorkerConfig,
@@ -36,6 +42,7 @@ export function registerWorkers(
   indexingConfig: IndexingWorkerConfig = DEFAULT_INDEXING_WORKER_CONFIG,
   analyzerClient?: IndexingAnalyzerPort,
   shutdownSignal?: AbortSignal,
+  investigationConfig: InvestigationWorkerConfig = DEFAULT_INVESTIGATION_WORKER_CONFIG,
 ): Worker[] {
   const systemPingWorker = new Worker<SystemPingPayload>(
     SYSTEM_PING_QUEUE,
@@ -78,11 +85,25 @@ export function registerWorkers(
     },
   );
 
+  const investigationWorker = new Worker(
+    INVESTIGATION_QUEUE,
+    async (job) =>
+      processRepositoryInvestigation(job, prisma, logger, {
+        config: investigationConfig,
+        ...(shutdownSignal ? { shutdownSignal } : {}),
+      }),
+    {
+      connection,
+      concurrency,
+    },
+  );
+
   for (const [queueName, worker] of [
     [SYSTEM_PING_QUEUE, systemPingWorker],
     [REPOSITORY_INGESTION_QUEUE, ingestionWorker],
     [REPOSITORY_INVENTORY_QUEUE, inventoryWorker],
     [REPOSITORY_INDEXING_QUEUE, indexingWorker],
+    [INVESTIGATION_QUEUE, investigationWorker],
   ] as const) {
     worker.on('failed', (job, err) => {
       logger.error({ jobId: job?.id, queue: queueName, err: err.message }, 'Worker job failed');
@@ -93,5 +114,11 @@ export function registerWorkers(
     });
   }
 
-  return [systemPingWorker, ingestionWorker, inventoryWorker, indexingWorker];
+  return [
+    systemPingWorker,
+    ingestionWorker,
+    inventoryWorker,
+    indexingWorker,
+    investigationWorker,
+  ];
 }

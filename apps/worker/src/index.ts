@@ -2,6 +2,8 @@ import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { WorkerEnvSchema, parseEnv } from '@forgelens/config';
 import {
+  INVESTIGATION_QUEUE,
+  MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
   REPOSITORY_INDEXING_QUEUE,
   REPOSITORY_INGESTION_QUEUE,
   REPOSITORY_INVENTORY_QUEUE,
@@ -44,6 +46,9 @@ async function main(): Promise<void> {
   const indexingQueue = new Queue(REPOSITORY_INDEXING_QUEUE, {
     connection: redis,
   });
+  const investigationQueue = new Queue(INVESTIGATION_QUEUE, {
+    connection: redis,
+  });
 
   const analyzerClient = new AnalyzerClient({
     baseUrl: env.ANALYZER_BASE_URL,
@@ -55,7 +60,12 @@ async function main(): Promise<void> {
 
   const outboxDispatcher = new OutboxDispatcher({
     store: createPrismaOutboxStore(prisma),
-    queue: { ingestion: ingestionQueue, inventory: inventoryQueue, indexing: indexingQueue },
+    queue: {
+      ingestion: ingestionQueue,
+      inventory: inventoryQueue,
+      indexing: indexingQueue,
+      investigation: investigationQueue,
+    },
     logger,
     pollIntervalMs: env.OUTBOX_POLL_INTERVAL_MS,
     batchSize: env.OUTBOX_BATCH_SIZE,
@@ -108,6 +118,11 @@ async function main(): Promise<void> {
     },
     analyzerClient,
     shutdownController.signal,
+    {
+      leaseMs: env.WORKER_LEASE_MS,
+      localizationTimeoutMs: 60_000,
+      maxExecutionAttempts: MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
+    },
   );
   outboxDispatcher.start();
 
@@ -148,6 +163,7 @@ async function main(): Promise<void> {
       await ingestionQueue.close();
       await inventoryQueue.close();
       await indexingQueue.close();
+      await investigationQueue.close();
       await new Promise<void>((resolve, reject) => {
         healthServer.close((err) => (err ? reject(err) : resolve()));
       });
