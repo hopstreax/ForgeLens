@@ -3227,27 +3227,77 @@ describe('repository-indexing PostgreSQL integration', () => {
     }
   });
 
-  it('does not claim or fail investigation.requested.v1 outbox events while dispatching supported events without starvation', async () => {
+  it('dispatches investigation.requested.v1 and ingestion events to their queues while leaving unsupported events PENDING without starvation', async () => {
     if (!dbAvailable) return;
     const unsupportedId = randomUUID();
-    const supportedId = randomUUID();
+    const investigationEvtId = randomUUID();
+    const ingestionEvtId = randomUUID();
+    const staleInvestigationEvtId = randomUUID();
     const initialAvailableAt = new Date(Date.now() - 10_000);
+    const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
+    const index = await prisma.repositoryIndex.create({
+      data: {
+        revisionId: rev.id,
+        analyzerVersion: '0.1.0',
+        idempotencyKey: `${rev.id}:0.1.0`,
+        generationCounter: 1,
+      },
+    });
+    const gen = await prisma.repositoryIndexGeneration.create({
+      data: {
+        indexId: index.id,
+        generation: 1,
+        inventoryId: inv.id,
+        revisionId: rev.id,
+        status: 'COMPLETED',
+        retentionStatus: 'RETAINED',
+        completedAt: new Date(),
+      },
+    });
+    const investigation = await prisma.investigation.create({
+      data: {
+        repositoryId: repo.id,
+        revisionId: rev.id,
+        indexId: index.id,
+        generationId: gen.id,
+        generation: 1,
+        idempotencyKey: `idem-${investigationEvtId}`,
+        requestDigest: 'a'.repeat(64),
+        bugReport: 'Test bug report',
+        status: 'QUEUED',
+        queuedOutboxEventId: investigationEvtId,
+        symptoms: {
+          create: { ordinal: 0, description: 'Test symptom' },
+        },
+      },
+    });
 
     try {
       await prisma.outboxEvent.create({
         data: {
           id: unsupportedId,
-          eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
-          aggregateType: 'Investigation',
+          eventType: 'future.unsupported.v1',
+          aggregateType: 'FutureAggregate',
           aggregateId: randomUUID(),
           availableAt: initialAvailableAt,
+          payload: { schemaVersion: 'v1' },
+          status: 'PENDING',
+        },
+      });
+      await prisma.outboxEvent.create({
+        data: {
+          id: staleInvestigationEvtId,
+          eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
+          aggregateType: 'Investigation',
+          aggregateId: investigation.id,
+          availableAt: new Date(Date.now() - 7_000),
           payload: {
             schemaVersion: 'v1',
-            investigationId: randomUUID(),
-            repositoryId: randomUUID(),
-            revisionId: randomUUID(),
-            indexId: randomUUID(),
-            generationId: randomUUID(),
+            investigationId: investigation.id,
+            repositoryId: repo.id,
+            revisionId: rev.id,
+            indexId: index.id,
+            generationId: gen.id,
             generation: 1,
           },
           status: 'PENDING',
@@ -3255,15 +3305,34 @@ describe('repository-indexing PostgreSQL integration', () => {
       });
       await prisma.outboxEvent.create({
         data: {
-          id: supportedId,
-          eventType: OUTBOX_EVENT_INGESTION_REQUESTED,
-          aggregateType: 'RepositoryIngestion',
-          aggregateId: randomUUID(),
+          id: investigationEvtId,
+          eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
+          aggregateType: 'Investigation',
+          aggregateId: investigation.id,
           availableAt: new Date(Date.now() - 5_000),
           payload: {
             schemaVersion: 'v1',
+            investigationId: investigation.id,
+            repositoryId: repo.id,
+            revisionId: rev.id,
+            indexId: index.id,
+            generationId: gen.id,
+            generation: 1,
+          },
+          status: 'PENDING',
+        },
+      });
+      await prisma.outboxEvent.create({
+        data: {
+          id: ingestionEvtId,
+          eventType: OUTBOX_EVENT_INGESTION_REQUESTED,
+          aggregateType: 'RepositoryIngestion',
+          aggregateId: randomUUID(),
+          availableAt: new Date(Date.now() - 3_000),
+          payload: {
+            schemaVersion: 'v1',
             ingestionId: randomUUID(),
-            repositoryId: randomUUID(),
+            repositoryId: repo.id,
             requestedRef: 'main',
             generation: 1,
           },
@@ -3272,15 +3341,21 @@ describe('repository-indexing PostgreSQL integration', () => {
       });
 
       const store = createPrismaOutboxStore(prisma);
-      const add = vi.fn(async () => ({ id: 'ok' }) as unknown as Job);
-      const res = await dispatchOutboxBatch(store, { ingestion: { add } }, logger, {
-        batchSize: 1,
-      });
+      const ingestionAdd = vi.fn(async () => ({ id: 'ok-ing' }) as unknown as Job);
+      const investigationAdd = vi.fn(async () => ({ id: 'ok-inv' }) as unknown as Job);
+      const res = await dispatchOutboxBatch(
+        store,
+        { ingestion: { add: ingestionAdd }, investigation: { add: investigationAdd } },
+        logger,
+        { batchSize: 10 },
+      );
 
-      expect(res.claimed).toBe(1);
-      expect(res.published).toBe(1);
+      expect(res.claimed).toBe(3);
+      expect(res.published).toBe(2);
+      expect(res.staleFenced).toBe(1);
       expect(res.failed).toBe(0);
-      expect(add).toHaveBeenCalledTimes(1);
+      expect(investigationAdd).toHaveBeenCalledTimes(1);
+      expect(ingestionAdd).toHaveBeenCalledTimes(1);
 
       const unsupportedRow = await prisma.outboxEvent.findUniqueOrThrow({
         where: { id: unsupportedId },
@@ -3290,14 +3365,22 @@ describe('repository-indexing PostgreSQL integration', () => {
       expect(unsupportedRow.lastError).toBeNull();
       expect(unsupportedRow.availableAt.getTime()).toBe(initialAvailableAt.getTime());
 
-      const supportedRow = await prisma.outboxEvent.findUniqueOrThrow({
-        where: { id: supportedId },
+      const invEvtRow = await prisma.outboxEvent.findUniqueOrThrow({
+        where: { id: investigationEvtId },
       });
-      expect(supportedRow.status).toBe('PUBLISHED');
+      expect(invEvtRow.status).toBe('PUBLISHED');
+
+      const ingEvtRow = await prisma.outboxEvent.findUniqueOrThrow({
+        where: { id: ingestionEvtId },
+      });
+      expect(ingEvtRow.status).toBe('PUBLISHED');
     } finally {
       await prisma.outboxEvent.deleteMany({
-        where: { id: { in: [unsupportedId, supportedId] } },
+        where: {
+          id: { in: [unsupportedId, investigationEvtId, ingestionEvtId, staleInvestigationEvtId] },
+        },
       });
+      await deleteTestRepository(prisma, repo.id);
     }
   });
 });

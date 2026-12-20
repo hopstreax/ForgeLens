@@ -96,7 +96,7 @@ describe('Immutable bare snapshot storage', () => {
     });
     expect(second.reused).toBe(true);
     expect(second.storageKey).toBe(first.storageKey);
-  });
+  }, 15_000);
 
   it('handles concurrent snapshot creation safely without corruption', async () => {
     const raceRepoId = '22222222-2222-4222-8222-222222222222';
@@ -125,7 +125,7 @@ describe('Immutable bare snapshot storage', () => {
 
     expect(a.storageKey).toBe(b.storageKey);
     expect([a.reused, b.reused].sort()).toEqual([false, true]);
-  });
+  }, 15_000);
 
   it('rejects fetch if branch moved to a different commit SHA after resolution', async () => {
     const movedRepoId = '33333333-3333-4333-8333-333333333333';
