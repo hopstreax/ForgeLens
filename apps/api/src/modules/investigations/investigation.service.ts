@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import {
   computeInvestigationRequestDigest,
   type CreateInvestigationRequest,
+  type EvidenceExhaustedBudget,
   INVESTIGATION_CONTRACT_VERSION,
   type InvestigationDto,
+  type InvestigationEvidenceStatus,
   type InvestigationStatus,
   type LocalizationExhaustedBudget,
   type LocalizationOutcome,
@@ -36,6 +38,10 @@ export interface InvestigationRecord {
   localizationOutcome?: LocalizationOutcome | null;
   localizationTruncated?: boolean;
   localizationExhaustedBudgetsJson?: unknown;
+  evidenceStatus?: InvestigationEvidenceStatus | null;
+  evidenceTruncated?: boolean;
+  evidenceExhaustedBudgetsJson?: unknown;
+  evidenceBuildDigest?: string | null;
   createdAt: Date;
   updatedAt: Date;
   symptoms: InvestigationSymptomRecord[];
@@ -84,6 +90,12 @@ export function toInvestigationDto(record: InvestigationRecord): InvestigationDt
     localizationExhaustedBudgets: Array.isArray(record.localizationExhaustedBudgetsJson)
       ? (record.localizationExhaustedBudgetsJson as LocalizationExhaustedBudget[])
       : [],
+    evidenceStatus: record.evidenceStatus ?? null,
+    evidenceTruncated: record.evidenceTruncated ?? false,
+    evidenceExhaustedBudgets: Array.isArray(record.evidenceExhaustedBudgetsJson)
+      ? (record.evidenceExhaustedBudgetsJson as EvidenceExhaustedBudget[])
+      : [],
+    evidenceBuildDigest: record.evidenceBuildDigest ?? null,
     symptoms: [...record.symptoms]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((s) => ({

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { EvidenceExhaustedBudgetSchema, InvestigationEvidenceStatusSchema } from './evidence.js';
 
 export const INVESTIGATION_CONTRACT_VERSION = 'v1' as const;
 export const INVESTIGATION_QUEUE = 'investigation' as const;
@@ -215,6 +216,13 @@ export const InvestigationDtoSchema = z.object({
   localizationOutcome: LocalizationOutcomeSchema.nullable(),
   localizationTruncated: z.boolean(),
   localizationExhaustedBudgets: z.array(LocalizationExhaustedBudgetSchema),
+  evidenceStatus: InvestigationEvidenceStatusSchema.nullable(),
+  evidenceTruncated: z.boolean(),
+  evidenceExhaustedBudgets: z.array(EvidenceExhaustedBudgetSchema),
+  evidenceBuildDigest: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullable(),
   symptoms: z.array(InvestigationSymptomDtoSchema),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),

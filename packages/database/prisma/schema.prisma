@@ -152,6 +152,65 @@ enum LocalizationAmbiguityReason {
   RETRIEVAL_BUDGET_EXHAUSTED
 }
 
+enum EvidenceItemKind {
+  SYMBOL
+  FILE
+  EXTERNAL_PACKAGE
+  UNRESOLVED_TARGET
+  DIAGNOSTIC
+  FILE_OUTCOME
+}
+
+enum RepositoryFactStatus {
+  VERIFIED_PRESENT
+  EXTERNAL_TARGET
+  UNRESOLVED_TARGET
+  PARTIAL_ANALYSIS
+}
+
+enum SymptomAttributionCertainty {
+  EXACT_SEED
+  FILE_SEED
+  AMBIGUOUS_SEED
+  TRAVERSAL_FROM_EXACT
+  TRAVERSAL_FROM_AMBIGUOUS
+  CONTEXT_ONLY
+}
+
+enum EvidenceRelationType {
+  CALLS
+  REFERENCES
+  TYPE_REFERENCES
+  EXTENDS
+  IMPLEMENTS
+  IMPORTS_SYMBOL
+  RE_EXPORTS_SYMBOL
+  MODULE_DEPENDENCY
+  CONTAINED_IN_FILE
+  HAS_DIAGNOSTIC
+  HAS_FILE_OUTCOME
+}
+
+enum EvidenceDirection {
+  INCOMING
+  OUTGOING
+  CONTEXT
+}
+
+enum EvidenceProvenanceRole {
+  LOCALIZATION_SEED
+  GRAPH_NEIGHBOR
+  MODULE_DEPENDENCY
+  DIAGNOSTIC_CONTEXT
+  OUTCOME_CONTEXT
+}
+
+enum InvestigationEvidenceStatus {
+  COMPLETE
+  PARTIAL
+  EMPTY
+}
+
 enum IndexBatchStatus {
   COMPLETED
 }
@@ -489,6 +548,7 @@ model RepositorySymbol {
   outgoingEdges      RepositorySymbolEdge[]      @relation("SymbolEdgeSource")
   incomingEdges      RepositorySymbolEdge[]      @relation("SymbolEdgeTarget")
   localizations      InvestigationLocalization[]
+  evidenceItems      InvestigationEvidenceItem[]
 
   @@unique([indexId, generation, symbolId])
   @@index([indexId, generation, filePath])
@@ -514,9 +574,11 @@ model RepositoryModuleEdge {
   endLine            Int                       @map("end_line")
   endColumn          Int                       @map("end_column")
   syntaxSource       SyntaxSource              @map("syntax_source")
-  semanticSource     SemanticSource?           @map("semantic_source")
-  createdAt          DateTime                  @default(now()) @map("created_at")
+  semanticSource     SemanticSource?             @map("semantic_source")
+  createdAt          DateTime                    @default(now()) @map("created_at")
+  evidenceEdges      InvestigationEvidenceEdge[]
 
+  @@unique([indexId, generation, id])
   @@index([indexId, generation, sourcePath])
   @@index([indexId, generation, resolvedTargetPath])
   @@map("repository_module_edges")
@@ -568,8 +630,9 @@ model RepositorySymbolEdge {
   startColumn      Int                       @map("start_column")
   endLine          Int                       @map("end_line")
   endColumn        Int                       @map("end_column")
-  semanticSource   SemanticSource            @map("semantic_source")
-  createdAt        DateTime                  @default(now()) @map("created_at")
+  semanticSource   SemanticSource              @map("semantic_source")
+  createdAt        DateTime                    @default(now()) @map("created_at")
+  evidenceEdges    InvestigationEvidenceEdge[]
 
   @@unique([indexId, generation, edgeId])
   @@index([indexId, generation, sourceSymbolId, edgeKind])
@@ -593,9 +656,11 @@ model RepositoryIndexFileOutcome {
   edgeCount        Int                       @default(0) @map("edge_count")
   diagnosticCount  Int                       @default(0) @map("diagnostic_count")
   errorCode        String?                   @map("error_code")
-  errorMessage     String?                   @map("error_message")
-  createdAt        DateTime                  @default(now()) @map("created_at")
+  errorMessage     String?                     @map("error_message")
+  createdAt        DateTime                    @default(now()) @map("created_at")
+  evidenceItems    InvestigationEvidenceItem[]
 
+  @@unique([indexId, generation, id])
   @@unique([indexId, generation, path])
   @@index([indexId, generation, status])
   @@map("repository_index_file_outcomes")
@@ -614,8 +679,10 @@ model RepositoryIndexDiagnostic {
   startLine        Int?                      @map("start_line")
   startColumn      Int?                      @map("start_column")
   source           DiagnosticSource
-  createdAt        DateTime                  @default(now()) @map("created_at")
+  createdAt        DateTime                    @default(now()) @map("created_at")
+  evidenceItems    InvestigationEvidenceItem[]
 
+  @@unique([indexId, generation, id])
   @@index([indexId, generation, filePath])
   @@map("repository_index_diagnostics")
 }
@@ -721,6 +788,10 @@ model Investigation {
   localizationOutcome              LocalizationOutcome?        @map("localization_outcome")
   localizationTruncated            Boolean                     @default(false) @map("localization_truncated")
   localizationExhaustedBudgetsJson Json                        @default("[]") @map("localization_exhausted_budgets_json")
+  evidenceStatus                   InvestigationEvidenceStatus? @map("evidence_status")
+  evidenceTruncated                Boolean                     @default(false) @map("evidence_truncated")
+  evidenceExhaustedBudgetsJson     Json                        @default("[]") @map("evidence_exhausted_budgets_json")
+  evidenceBuildDigest              String?                     @map("evidence_build_digest") @db.VarChar(64)
   startedAt                        DateTime?                   @map("started_at")
   completedAt         DateTime?                   @map("completed_at")
   durationMs          Int?                        @map("duration_ms")
@@ -728,6 +799,9 @@ model Investigation {
   updatedAt           DateTime                    @updatedAt @map("updated_at")
   symptoms            InvestigationSymptom[]
   localizations       InvestigationLocalization[]
+  evidenceItems       InvestigationEvidenceItem[]
+  evidenceEdges       InvestigationEvidenceEdge[]
+  evidenceProvenance  InvestigationEvidenceProvenance[]
 
   @@unique([repositoryId, idempotencyKey])
   @@unique([id, indexId, generation])
@@ -744,8 +818,9 @@ model InvestigationSymptom {
   investigation   Investigation               @relation(fields: [investigationId], references: [id], onDelete: Cascade)
   ordinal         Int
   description     String
-  createdAt       DateTime                    @default(now()) @map("created_at")
-  localizations   InvestigationLocalization[]
+  createdAt          DateTime                          @default(now()) @map("created_at")
+  localizations      InvestigationLocalization[]
+  evidenceProvenance InvestigationEvidenceProvenance[]
 
   @@unique([investigationId, id])
   @@unique([investigationId, ordinal])
@@ -775,10 +850,106 @@ model InvestigationLocalization {
   truncated            Boolean                      @default(false)
   evidenceGroupIdsJson Json                         @default("[]") @map("evidence_group_ids_json")
   createdAt            DateTime                     @default(now()) @map("created_at")
+  evidenceProvenance   InvestigationEvidenceProvenance[]
 
   @@unique([investigationId, localizationKey])
+  @@unique([investigationId, symptomId, id])
   @@index([investigationId, score])
   @@index([symptomId, score])
   @@index([indexId, generation, symbolId])
   @@map("investigation_localizations")
+}
+
+/// Deduplicated, generation-pinned evidence node constructed for an Investigation.
+model InvestigationEvidenceItem {
+  id                   String                          @id @default(uuid())
+  investigationId      String                          @map("investigation_id")
+  indexId              String                          @map("index_id")
+  generation           Int
+  investigation        Investigation                   @relation(fields: [investigationId, indexId, generation], references: [id, indexId, generation], onDelete: Cascade)
+  evidenceKey          String                          @map("evidence_key") @db.VarChar(64)
+  itemKind             EvidenceItemKind                @map("item_kind")
+  factStatus           RepositoryFactStatus            @map("fact_status")
+  attributionSummary   SymptomAttributionCertainty     @map("attribution_summary")
+  hopDistance          Int                             @map("hop_distance")
+  relevanceScore       Int                             @map("relevance_score")
+  label                String
+  filePath             String?                         @map("file_path")
+  externalPackage      String?                         @map("external_package")
+  symbolId             String?                         @map("symbol_id") @db.VarChar(64)
+  symbol               RepositorySymbol?               @relation(fields: [indexId, generation, symbolId], references: [indexId, generation, symbolId], onDelete: NoAction, onUpdate: NoAction)
+  diagnosticId         String?                         @map("diagnostic_id")
+  diagnostic           RepositoryIndexDiagnostic?      @relation(fields: [indexId, generation, diagnosticId], references: [indexId, generation, id], onDelete: NoAction, onUpdate: NoAction)
+  fileOutcomeId        String?                         @map("file_outcome_id")
+  fileOutcome          RepositoryIndexFileOutcome?     @relation(fields: [indexId, generation, fileOutcomeId], references: [indexId, generation, id], onDelete: NoAction, onUpdate: NoAction)
+  createdAt            DateTime                        @default(now()) @map("created_at")
+  outgoingEdges        InvestigationEvidenceEdge[]     @relation("EvidenceEdgeSource")
+  incomingEdges        InvestigationEvidenceEdge[]     @relation("EvidenceEdgeTarget")
+  provenance           InvestigationEvidenceProvenance[]
+
+  @@unique([investigationId, id])
+  @@unique([investigationId, indexId, generation, id])
+  @@unique([investigationId, evidenceKey])
+  @@index([investigationId, hopDistance, relevanceScore])
+  @@index([investigationId, itemKind, factStatus])
+  @@index([indexId, generation, symbolId])
+  @@map("investigation_evidence_items")
+}
+
+/// Generation-pinned relationship edge between two InvestigationEvidenceItem nodes.
+model InvestigationEvidenceEdge {
+  id                String                    @id @default(uuid())
+  investigationId   String                    @map("investigation_id")
+  indexId           String                    @map("index_id")
+  generation        Int
+  investigation     Investigation             @relation(fields: [investigationId, indexId, generation], references: [id, indexId, generation], onDelete: Cascade, map: "fk_inv_ev_edge_inv")
+  edgeKey           String                    @map("edge_key") @db.VarChar(64)
+  sourceItemId      String                    @map("source_item_id")
+  sourceItem        InvestigationEvidenceItem @relation("EvidenceEdgeSource", fields: [investigationId, indexId, generation, sourceItemId], references: [investigationId, indexId, generation, id], onDelete: Cascade, onUpdate: NoAction, map: "fk_inv_ev_edge_src")
+  targetItemId      String                    @map("target_item_id")
+  targetItem        InvestigationEvidenceItem @relation("EvidenceEdgeTarget", fields: [investigationId, indexId, generation, targetItemId], references: [investigationId, indexId, generation, id], onDelete: Cascade, onUpdate: NoAction, map: "fk_inv_ev_edge_tgt")
+  relationType      EvidenceRelationType      @map("relation_type")
+  factStatus        RepositoryFactStatus      @map("fact_status")
+  directionFromSeed EvidenceDirection         @map("direction_from_seed")
+  resolutionStatus  String?                   @map("resolution_status")
+  resolutionReason  String?                   @map("resolution_reason")
+  hopDistance       Int                       @map("hop_distance")
+  symbolEdgeId      String?                   @map("symbol_edge_id") @db.VarChar(64)
+  symbolEdge        RepositorySymbolEdge?     @relation(fields: [indexId, generation, symbolEdgeId], references: [indexId, generation, edgeId], onDelete: NoAction, onUpdate: NoAction)
+  moduleEdgeId      String?                   @map("module_edge_id")
+  moduleEdge        RepositoryModuleEdge?     @relation(fields: [indexId, generation, moduleEdgeId], references: [indexId, generation, id], onDelete: NoAction, onUpdate: NoAction)
+  createdAt         DateTime                  @default(now()) @map("created_at")
+
+  @@unique([investigationId, edgeKey])
+  @@index([investigationId, relationType])
+  @@index([investigationId, sourceItemId])
+  @@index([investigationId, targetItemId])
+  @@index([indexId, generation, symbolEdgeId])
+  @@index([indexId, generation, moduleEdgeId])
+  @@map("investigation_evidence_edges")
+}
+
+/// Symptom and localization provenance link for a deduplicated InvestigationEvidenceItem.
+model InvestigationEvidenceProvenance {
+  id                   String                      @id @default(uuid())
+  investigationId      String                      @map("investigation_id")
+  indexId              String                      @map("index_id")
+  generation           Int
+  investigation        Investigation               @relation(fields: [investigationId, indexId, generation], references: [id, indexId, generation], onDelete: Cascade)
+  evidenceItemId       String                      @map("evidence_item_id")
+  evidenceItem         InvestigationEvidenceItem   @relation(fields: [investigationId, evidenceItemId], references: [investigationId, id], onDelete: Cascade)
+  symptomId            String                      @map("symptom_id")
+  symptom              InvestigationSymptom        @relation(fields: [investigationId, symptomId], references: [investigationId, id], onDelete: Cascade, map: "fk_inv_ev_prov_sym")
+  localizationId       String?                     @map("localization_id")
+  localization         InvestigationLocalization?  @relation(fields: [investigationId, symptomId, localizationId], references: [investigationId, symptomId, id], onDelete: Cascade, map: "fk_inv_ev_prov_loc")
+  provenanceKey        String                      @map("provenance_key") @db.VarChar(64)
+  role                 EvidenceProvenanceRole
+  attributionCertainty SymptomAttributionCertainty @map("attribution_certainty")
+  hopDistance          Int                         @map("hop_distance")
+  createdAt            DateTime                    @default(now()) @map("created_at")
+
+  @@unique([investigationId, provenanceKey])
+  @@index([investigationId, symptomId])
+  @@index([evidenceItemId])
+  @@map("investigation_evidence_provenance")
 }

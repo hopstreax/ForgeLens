@@ -1135,4 +1135,400 @@ describe('investigation domain & API PostgreSQL integration', () => {
       await deleteTestRepositories(prisma, [fxA.repo.id, fxB.repo.id]);
     }
   });
+
+  it('enforces Stage 3.1C-1 evidence graph composite FKs, item-kind CHECKs, canonical edge trigger, provenance ownership, and summary immutability', async () => {
+    if (!dbAvailable) return;
+    const fxA = await seedRepoWithGenerations();
+    const fxB = await seedRepoWithGenerations();
+    const app = buildApp({ logger, prisma });
+    await app.ready();
+
+    try {
+      const resA = await app.inject({
+        method: 'POST',
+        url: `/api/v1/repositories/${fxA.repo.id}/investigations`,
+        payload: {
+          idempotencyKey: 'c1-inv-a',
+          revisionId: fxA.rev.id,
+          indexId: fxA.index.id,
+          generationId: fxA.gen1Completed.id,
+          generation: 1,
+          bugReport: 'Bug A',
+          symptoms: ['Symptom A0', 'Symptom A1'],
+        },
+      });
+      const resB = await app.inject({
+        method: 'POST',
+        url: `/api/v1/repositories/${fxB.repo.id}/investigations`,
+        payload: {
+          idempotencyKey: 'c1-inv-b',
+          revisionId: fxB.rev.id,
+          indexId: fxB.index.id,
+          generationId: fxB.gen1Completed.id,
+          generation: 1,
+          bugReport: 'Bug B',
+          symptoms: ['Symptom B0'],
+        },
+      });
+      expect(resA.statusCode).toBe(201);
+      expect(resB.statusCode).toBe(201);
+      const invA = resA.json().investigation;
+
+      const symA1 = 'a'.repeat(64);
+      const symA2 = 'b'.repeat(64);
+      const symEdgeA = 'c'.repeat(64);
+      const symB = 'd'.repeat(64);
+
+      await prisma.repositorySymbol.createMany({
+        data: [
+          {
+            indexId: fxA.index.id,
+            generation: 1,
+            symbolId: symA1,
+            filePath: 'src/a.ts',
+            name: 'fnA1',
+            kind: 'FUNCTION',
+            overloadIndex: 0,
+            parametersJson: [],
+            startLine: 1,
+            startColumn: 1,
+            endLine: 5,
+            endColumn: 2,
+            language: 'typescript',
+            syntaxSource: 'TREE_SITTER',
+          },
+          {
+            indexId: fxA.index.id,
+            generation: 1,
+            symbolId: symA2,
+            filePath: 'src/a.ts',
+            name: 'fnA2',
+            kind: 'FUNCTION',
+            overloadIndex: 0,
+            parametersJson: [],
+            startLine: 7,
+            startColumn: 1,
+            endLine: 10,
+            endColumn: 2,
+            language: 'typescript',
+            syntaxSource: 'TREE_SITTER',
+          },
+          {
+            indexId: fxB.index.id,
+            generation: 1,
+            symbolId: symB,
+            filePath: 'src/b.ts',
+            name: 'fnB',
+            kind: 'FUNCTION',
+            overloadIndex: 0,
+            parametersJson: [],
+            startLine: 1,
+            startColumn: 1,
+            endLine: 5,
+            endColumn: 2,
+            language: 'typescript',
+            syntaxSource: 'TREE_SITTER',
+          },
+        ],
+      });
+
+      await prisma.repositorySymbolEdge.create({
+        data: {
+          indexId: fxA.index.id,
+          generation: 1,
+          edgeId: symEdgeA,
+          edgeKind: 'CALLS',
+          sourceFilePath: 'src/a.ts',
+          sourceSymbolId: symA1,
+          targetFilePath: 'src/a.ts',
+          targetSymbolId: symA2,
+          rawName: 'fnA2',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          startLine: 2,
+          startColumn: 3,
+          endLine: 2,
+          endColumn: 9,
+          semanticSource: 'TS_COMPILER_API',
+        },
+      });
+
+      const modEdgeA = await prisma.repositoryModuleEdge.create({
+        data: {
+          indexId: fxA.index.id,
+          generation: 1,
+          edgeKind: 'STATIC_IMPORT',
+          sourcePath: 'src/a.ts',
+          rawSpecifier: 'lodash',
+          importedNames: ['debounce'],
+          resolutionStatus: 'EXTERNAL_PACKAGE',
+          startLine: 1,
+          startColumn: 1,
+          endLine: 1,
+          endColumn: 25,
+          syntaxSource: 'TREE_SITTER',
+        },
+      });
+
+      // Transition invA to RUNNING so evidence can be inserted
+      await prisma.investigation.update({
+        where: { id: invA.id },
+        data: {
+          status: 'RUNNING',
+          queuedOutboxEventId: null,
+          claimToken: 'claim-c1',
+          leaseExpiresAt: new Date(Date.now() + 60_000),
+          attemptCount: 1,
+          startedAt: new Date(),
+        },
+      });
+
+      const locA0 = await prisma.investigationLocalization.create({
+        data: {
+          investigationId: invA.id,
+          symptomId: invA.symptoms[0].id,
+          indexId: fxA.index.id,
+          generation: 1,
+          symbolId: symA1,
+          localizationKey: '1'.repeat(64),
+          filePath: 'src/a.ts',
+          startLine: 1,
+          startColumn: 1,
+          matchKind: 'EXACT_SYMBOL',
+          score: 620,
+          matchedToken: 'fnA1',
+          certainty: 'EXACT',
+          evidenceGroupIdsJson: [`${invA.symptoms[0].id}::SYMBOL_NAME::fnA1`],
+        },
+      });
+
+      const itemA1 = await prisma.investigationEvidenceItem.create({
+        data: {
+          investigationId: invA.id,
+          indexId: fxA.index.id,
+          generation: 1,
+          evidenceKey: '2'.repeat(64),
+          itemKind: 'SYMBOL',
+          factStatus: 'VERIFIED_PRESENT',
+          attributionSummary: 'EXACT_SEED',
+          hopDistance: 0,
+          relevanceScore: 620,
+          label: 'fnA1',
+          filePath: 'src/a.ts',
+          symbolId: symA1,
+        },
+      });
+      const itemA2 = await prisma.investigationEvidenceItem.create({
+        data: {
+          investigationId: invA.id,
+          indexId: fxA.index.id,
+          generation: 1,
+          evidenceKey: '3'.repeat(64),
+          itemKind: 'SYMBOL',
+          factStatus: 'VERIFIED_PRESENT',
+          attributionSummary: 'TRAVERSAL_FROM_EXACT',
+          hopDistance: 1,
+          relevanceScore: 500,
+          label: 'fnA2',
+          filePath: 'src/a.ts',
+          symbolId: symA2,
+        },
+      });
+      const itemExt = await prisma.investigationEvidenceItem.create({
+        data: {
+          investigationId: invA.id,
+          indexId: fxA.index.id,
+          generation: 1,
+          evidenceKey: '4'.repeat(64),
+          itemKind: 'EXTERNAL_PACKAGE',
+          factStatus: 'EXTERNAL_TARGET',
+          attributionSummary: 'CONTEXT_ONLY',
+          hopDistance: 1,
+          relevanceScore: 300,
+          label: 'lodash',
+          externalPackage: 'lodash',
+        },
+      });
+
+      // 1. Item-kind CHECK constraint rejects SYMBOL without symbolId
+      await expect(
+        prisma.investigationEvidenceItem.create({
+          data: {
+            investigationId: invA.id,
+            indexId: fxA.index.id,
+            generation: 1,
+            evidenceKey: '5'.repeat(64),
+            itemKind: 'SYMBOL',
+            factStatus: 'VERIFIED_PRESENT',
+            attributionSummary: 'EXACT_SEED',
+            hopDistance: 0,
+            relevanceScore: 100,
+            label: 'broken',
+            symbolId: null,
+          },
+        }),
+      ).rejects.toThrow();
+
+      // 2. Cross-index/generation symbolId rejected by composite FK
+      await expect(
+        prisma.investigationEvidenceItem.create({
+          data: {
+            investigationId: invA.id,
+            indexId: fxA.index.id,
+            generation: 1,
+            evidenceKey: '6'.repeat(64),
+            itemKind: 'SYMBOL',
+            factStatus: 'VERIFIED_PRESENT',
+            attributionSummary: 'EXACT_SEED',
+            hopDistance: 0,
+            relevanceScore: 100,
+            label: 'cross-gen',
+            symbolId: symB,
+          },
+        }),
+      ).rejects.toThrow();
+
+      // 3. Valid canonical symbol edge + module edge succeed
+      await prisma.investigationEvidenceEdge.create({
+        data: {
+          investigationId: invA.id,
+          indexId: fxA.index.id,
+          generation: 1,
+          edgeKey: '7'.repeat(64),
+          sourceItemId: itemA1.id,
+          targetItemId: itemA2.id,
+          relationType: 'CALLS',
+          factStatus: 'VERIFIED_PRESENT',
+          directionFromSeed: 'OUTGOING',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          hopDistance: 1,
+          symbolEdgeId: symEdgeA,
+        },
+      });
+      await prisma.investigationEvidenceEdge.create({
+        data: {
+          investigationId: invA.id,
+          indexId: fxA.index.id,
+          generation: 1,
+          edgeKey: '8'.repeat(64),
+          sourceItemId: itemA1.id,
+          targetItemId: itemExt.id,
+          relationType: 'MODULE_DEPENDENCY',
+          factStatus: 'EXTERNAL_TARGET',
+          directionFromSeed: 'OUTGOING',
+          resolutionStatus: 'EXTERNAL_PACKAGE',
+          hopDistance: 1,
+          moduleEdgeId: modEdgeA.id,
+        },
+      });
+
+      // 4. Mismatched canonical edge_kind rejected by trigger
+      await expect(
+        prisma.investigationEvidenceEdge.create({
+          data: {
+            investigationId: invA.id,
+            indexId: fxA.index.id,
+            generation: 1,
+            edgeKey: '9'.repeat(64),
+            sourceItemId: itemA1.id,
+            targetItemId: itemA2.id,
+            relationType: 'REFERENCES',
+            factStatus: 'VERIFIED_PRESENT',
+            directionFromSeed: 'OUTGOING',
+            resolutionStatus: 'RESOLVED_INTERNAL',
+            hopDistance: 1,
+            symbolEdgeId: symEdgeA,
+          },
+        }),
+      ).rejects.toThrow(/edge_kind/i);
+
+      // 5. Mismatched resolution_status rejected by trigger
+      await expect(
+        prisma.investigationEvidenceEdge.create({
+          data: {
+            investigationId: invA.id,
+            indexId: fxA.index.id,
+            generation: 1,
+            edgeKey: 'e'.repeat(64),
+            sourceItemId: itemA1.id,
+            targetItemId: itemA2.id,
+            relationType: 'CALLS',
+            factStatus: 'VERIFIED_PRESENT',
+            directionFromSeed: 'OUTGOING',
+            resolutionStatus: 'UNRESOLVED',
+            hopDistance: 1,
+            symbolEdgeId: symEdgeA,
+          },
+        }),
+      ).rejects.toThrow(/resolution_status/i);
+
+      // 6. Provenance ownership: localizationId belonging to Symptom A0 cannot link to Symptom A1
+      await expect(
+        prisma.investigationEvidenceProvenance.create({
+          data: {
+            investigationId: invA.id,
+            indexId: fxA.index.id,
+            generation: 1,
+            evidenceItemId: itemA1.id,
+            symptomId: invA.symptoms[1].id,
+            localizationId: locA0.id,
+            provenanceKey: 'f'.repeat(64),
+            role: 'LOCALIZATION_SEED',
+            attributionCertainty: 'EXACT_SEED',
+            hopDistance: 0,
+          },
+        }),
+      ).rejects.toThrow();
+
+      // 7. Evidence summary consistency & terminal immutability
+      await expect(
+        prisma.investigation.update({
+          where: { id: invA.id },
+          data: {
+            status: 'COMPLETED',
+            claimToken: null,
+            leaseExpiresAt: null,
+            localizationOutcome: 'EXACT',
+            evidenceStatus: 'COMPLETE',
+            evidenceTruncated: true,
+            evidenceExhaustedBudgetsJson: ['MAX_EVIDENCE_ITEMS'],
+            evidenceBuildDigest: 'a'.repeat(64),
+            completedAt: new Date(),
+          },
+        }),
+      ).rejects.toThrow();
+
+      await prisma.investigation.update({
+        where: { id: invA.id },
+        data: {
+          status: 'COMPLETED',
+          claimToken: null,
+          leaseExpiresAt: null,
+          localizationOutcome: 'EXACT',
+          evidenceStatus: 'COMPLETE',
+          evidenceTruncated: false,
+          evidenceExhaustedBudgetsJson: [],
+          evidenceBuildDigest: 'a'.repeat(64),
+          completedAt: new Date(),
+        },
+      });
+
+      await expect(
+        prisma.investigation.update({
+          where: { id: invA.id },
+          data: { evidenceStatus: 'PARTIAL' },
+        }),
+      ).rejects.toThrow(/immutable/i);
+    } finally {
+      await app.close();
+      await prisma.investigation.deleteMany({
+        where: { repositoryId: { in: [fxA.repo.id, fxB.repo.id] } },
+      });
+      await prisma.repositorySymbolEdge.deleteMany({ where: { indexId: fxA.index.id } });
+      await prisma.repositoryModuleEdge.deleteMany({ where: { indexId: fxA.index.id } });
+      await prisma.repositorySymbol.deleteMany({
+        where: { indexId: { in: [fxA.index.id, fxB.index.id] } },
+      });
+      await deleteTestRepositories(prisma, [fxA.repo.id, fxB.repo.id]);
+    }
+  });
 });
