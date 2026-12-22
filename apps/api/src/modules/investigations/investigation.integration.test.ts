@@ -1116,6 +1116,8 @@ describe('investigation domain & API PostgreSQL integration', () => {
           claimToken: null,
           leaseExpiresAt: null,
           localizationOutcome: 'EXACT',
+          evidenceStatus: 'COMPLETE',
+          evidenceBuildDigest: 'a'.repeat(64),
           completedAt: new Date(),
           durationMs: 25,
         },

@@ -1223,4 +1223,115 @@ describe('buildInvestigationEvidence', () => {
       ),
     ).rejects.toThrow(EvidenceCancelledError);
   });
+
+  it('enforces MAX_EVIDENCE_PROVENANCE deterministically without counting duplicate provenance updates', async () => {
+    const s0 = '1'.repeat(64);
+    const s1 = '2'.repeat(64);
+    const s2 = '3'.repeat(64);
+    const lookup = makeStubLookup({
+      includedFiles: ['src/a.ts'],
+      symbols: [
+        {
+          symbolId: s0,
+          filePath: 'src/a.ts',
+          name: 'seedSym',
+          fullyQualifiedName: 'seedSym',
+          kind: 'FUNCTION',
+          startLine: 1,
+          startColumn: 1,
+          endLine: 3,
+          endColumn: 1,
+        },
+        {
+          symbolId: s1,
+          filePath: 'src/a.ts',
+          name: 'neighborOne',
+          fullyQualifiedName: 'neighborOne',
+          kind: 'FUNCTION',
+          startLine: 5,
+          startColumn: 1,
+          endLine: 7,
+          endColumn: 1,
+        },
+        {
+          symbolId: s2,
+          filePath: 'src/a.ts',
+          name: 'neighborTwo',
+          fullyQualifiedName: 'neighborTwo',
+          kind: 'FUNCTION',
+          startLine: 9,
+          startColumn: 1,
+          endLine: 11,
+          endColumn: 1,
+        },
+      ],
+      symbolEdges: [
+        {
+          edgeId: 'a'.repeat(64),
+          edgeKind: 'CALLS',
+          sourceFilePath: 'src/a.ts',
+          sourceSymbolId: s0,
+          targetFilePath: 'src/a.ts',
+          targetSymbolId: s1,
+          externalPackage: null,
+          rawName: 'neighborOne',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          resolutionReason: null,
+          startLine: 2,
+          startColumn: 1,
+        },
+        {
+          edgeId: 'b'.repeat(64),
+          edgeKind: 'CALLS',
+          sourceFilePath: 'src/a.ts',
+          sourceSymbolId: s0,
+          targetFilePath: 'src/a.ts',
+          targetSymbolId: s2,
+          externalPackage: null,
+          rawName: 'neighborTwo',
+          resolutionStatus: 'RESOLVED_INTERNAL',
+          resolutionReason: null,
+          startLine: 3,
+          startColumn: 1,
+        },
+      ],
+    });
+
+    // Seed emits 1 LOCALIZATION_SEED provenance row (s0).
+    // Capping at 2 allows s0 + neighborOne (2 total), rejecting neighborTwo's provenance.
+    const capped = await buildInvestigationEvidence(
+      {
+        investigationId: IDS.inv,
+        repositoryId: IDS.repo,
+        revisionId: IDS.rev,
+        indexId: IDS.index,
+        generationId: IDS.genId,
+        generation: 1,
+        symptoms: [{ id: IDS.symp1, ordinal: 0, description: 'prov cap' }],
+        localizations: [
+          {
+            localizationId: IDS.loc1,
+            symptomId: IDS.symp1,
+            symptomOrdinal: 0,
+            localizationKey: '1'.repeat(64),
+            symbolId: s0,
+            filePath: 'src/a.ts',
+            startLine: 1,
+            startColumn: 1,
+            score: 1000,
+            certainty: 'EXACT',
+          },
+        ],
+      },
+      lookup,
+      { budgets: { maxEvidenceProvenance: 2 } },
+    );
+
+    expect(capped.evidenceStatus).toBe('PARTIAL');
+    expect(capped.evidenceTruncated).toBe(true);
+    expect(capped.evidenceExhaustedBudgets).toEqual(['MAX_EVIDENCE_PROVENANCE']);
+    expect(capped.provenance).toHaveLength(2);
+    expect(capped.stats.retainedProvenance).toBe(2);
+    expect(capped.provenance.filter((p) => p.role === 'LOCALIZATION_SEED')).toHaveLength(1);
+  });
 });

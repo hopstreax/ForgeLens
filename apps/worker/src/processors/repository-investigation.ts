@@ -11,6 +11,19 @@ import {
 import type { PrismaClient } from '@forgelens/database';
 import type { Logger } from '@forgelens/logger';
 import {
+  buildInvestigationEvidence,
+  type InvestigationEvidenceBuildResult,
+} from '../investigations/evidence-builder.js';
+import { type EvidenceBudgets } from '../investigations/evidence-budgets.js';
+import { type EvidenceSeedInput } from '../investigations/evidence-identity.js';
+import {
+  createPrismaEvidenceLookup,
+  EvidenceCancelledError,
+  EvidenceIntegrityError,
+  type EvidenceLookupPort,
+  EvidencePinError,
+} from '../investigations/prisma-evidence-lookup.js';
+import {
   type LocalizationBudgets,
   localizeInvestigationSymptoms,
 } from '../investigations/localization-engine.js';
@@ -25,14 +38,19 @@ import { ActiveLeaseHeldError } from './repository-ingestion.js';
 export interface InvestigationWorkerConfig {
   leaseMs: number;
   localizationTimeoutMs: number;
+  evidenceTimeoutMs?: number;
+  finalizationTxTimeoutMs?: number;
   maxExecutionAttempts: number;
   maxShutdownRequeues: number;
   budgets?: Partial<LocalizationBudgets>;
+  evidenceBudgets?: Partial<EvidenceBudgets>;
 }
 
 export const DEFAULT_INVESTIGATION_WORKER_CONFIG: InvestigationWorkerConfig = {
   leaseMs: 60_000,
   localizationTimeoutMs: 60_000,
+  evidenceTimeoutMs: 60_000,
+  finalizationTxTimeoutMs: 15_000,
   maxExecutionAttempts: MAX_INVESTIGATION_EXECUTION_ATTEMPTS,
   maxShutdownRequeues: MAX_INVESTIGATION_SHUTDOWN_REQUEUES,
 };
@@ -42,11 +60,20 @@ export interface ProcessInvestigationOutcome {
   reason?: string;
   outcome?: string;
   candidateCount?: number;
+  evidenceStatus?: string;
+  evidenceItemCount?: number;
+  evidenceEdgeCount?: number;
+  evidenceProvenanceCount?: number;
 }
+
+export type InvestigationTxClient = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
 export interface InvestigationExecutionDeps {
   localize?: typeof localizeInvestigationSymptoms;
   createLookup?: (prisma: PrismaClient) => LocalizationLookupPort;
+  buildEvidence?: typeof buildInvestigationEvidence;
+  createEvidenceLookup?: (prisma: PrismaClient) => EvidenceLookupPort;
+  onBeforeFinalizationCommit?: (tx: InvestigationTxClient) => Promise<void>;
 }
 
 export interface ProcessInvestigationOptions {
@@ -80,6 +107,16 @@ export class InvestigationFenceLostError extends Error {
   }
 }
 
+const EVIDENCE_PERSISTENCE_BATCH_SIZE = 250;
+
+function chunkArray<T>(items: readonly T[], batchSize: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    chunks.push(items.slice(i, i + batchSize));
+  }
+  return chunks;
+}
+
 export async function renewInvestigationLease(
   prisma: PrismaClient,
   input: {
@@ -97,6 +134,8 @@ export async function renewInvestigationLease(
     WHERE id = ${input.investigationId}
       AND status = 'RUNNING'
       AND claim_token = ${input.claimToken}
+      AND lease_expires_at IS NOT NULL
+      AND lease_expires_at > NOW()
   `;
   return affected === 1;
 }
@@ -205,16 +244,25 @@ export async function processRepositoryInvestigation(
     return { status: 'skipped', reason: 'concurrent_claim' };
   }
 
+  const evidenceTimeoutMs =
+    config.evidenceTimeoutMs ?? DEFAULT_INVESTIGATION_WORKER_CONFIG.evidenceTimeoutMs ?? 60_000;
+  const finalizationTxTimeoutMs =
+    config.finalizationTxTimeoutMs ??
+    DEFAULT_INVESTIGATION_WORKER_CONFIG.finalizationTxTimeoutMs ??
+    15_000;
+
   const startedMs = Date.now();
   const abortController = new AbortController();
   const renewIntervalMs = options.leaseRenewIntervalMs ?? Math.max(50, Math.floor(leaseMs / 3));
   let leaseLost = false;
   let overallTimedOut = false;
+  let timeoutPhase: 'LOCALIZATION' | 'EVIDENCE' = 'LOCALIZATION';
   let callerCancelled = false;
   let shutdownRequested = false;
   let finalized = false;
   let inFlightRenewal: Promise<void> | null = null;
   let heartbeatStopped = false;
+  let evidenceTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
   const onExternalCancel = () => {
     if (finalized) return;
@@ -260,24 +308,29 @@ export async function processRepositoryInvestigation(
     if (heartbeatStopped) return;
     heartbeatStopped = true;
     clearInterval(heartbeatTimer);
-    clearTimeout(overallTimeoutTimer);
+    clearTimeout(localizationTimeoutTimer);
+    if (evidenceTimeoutTimer) {
+      clearTimeout(evidenceTimeoutTimer);
+      evidenceTimeoutTimer = null;
+    }
     options.signal?.removeEventListener('abort', onExternalCancel);
     options.shutdownSignal?.removeEventListener('abort', onShutdown);
   };
 
-  const overallTimeoutTimer = setTimeout(() => {
+  const localizationTimeoutTimer = setTimeout(() => {
     if (finalized) return;
     overallTimedOut = true;
+    timeoutPhase = 'LOCALIZATION';
     abortController.abort(
       new InvestigationProcessingError(
         'INVESTIGATION_TIMEOUT',
-        `Investigation exceeded timeout of ${config.localizationTimeoutMs}ms`,
+        `Investigation exceeded localization timeout of ${config.localizationTimeoutMs}ms`,
         true,
       ),
     );
   }, config.localizationTimeoutMs);
-  if (typeof overallTimeoutTimer.unref === 'function') {
-    overallTimeoutTimer.unref();
+  if (typeof localizationTimeoutTimer.unref === 'function') {
+    localizationTimeoutTimer.unref();
   }
 
   const heartbeatTimer = setInterval(() => {
@@ -321,9 +374,16 @@ export async function processRepositoryInvestigation(
       throw new InvestigationFenceLostError();
     }
     if (overallTimedOut) {
+      if (timeoutPhase === 'EVIDENCE') {
+        throw new InvestigationProcessingError(
+          'EVIDENCE_TIMEOUT',
+          `Investigation exceeded evidence timeout of ${evidenceTimeoutMs}ms`,
+          true,
+        );
+      }
       throw new InvestigationProcessingError(
         'INVESTIGATION_TIMEOUT',
-        `Investigation exceeded timeout of ${config.localizationTimeoutMs}ms`,
+        `Investigation exceeded localization timeout of ${config.localizationTimeoutMs}ms`,
         true,
       );
     }
@@ -392,79 +452,102 @@ export async function processRepositoryInvestigation(
 
     checkControlState();
 
-    // Atomic finalization preserving global lock order:
-    // 1. repository_indexes (FOR UPDATE) -> 2. repository_index_generations (FOR SHARE) -> 3. investigations (FOR UPDATE)
-    const durationMs = Math.max(0, Date.now() - startedMs);
-    const sortedExhaustedBudgets = [...localizationResult.exhaustedBudgets].sort();
+    // Step B — Fenced localization persistence (must precede evidence construction so persisted
+    // localization IDs exist for verifyOwnershipAndScope and InvestigationEvidenceProvenance FKs).
+    const symptomOrdinalById = new Map(investigation.symptoms.map((s) => [s.id, s.ordinal]));
+    const persistedSeeds = await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`
+          SELECT id
+          FROM repository_indexes
+          WHERE id = ${payload.indexId}
+          FOR UPDATE
+        `;
 
-    const finalizedStatus = await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`
-        SELECT id
-        FROM repository_indexes
-        WHERE id = ${payload.indexId}
-        FOR UPDATE
-      `;
+        const genRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            indexId: string;
+            revisionId: string;
+            generation: number;
+            status: string;
+            retentionStatus: string;
+          }>
+        >`
+          SELECT
+            id,
+            index_id AS "indexId",
+            revision_id AS "revisionId",
+            generation,
+            status::text AS status,
+            retention_status::text AS "retentionStatus"
+          FROM repository_index_generations
+          WHERE id = ${payload.generationId}
+          FOR SHARE
+        `;
+        const gen = genRows[0];
+        if (
+          !gen ||
+          gen.indexId !== payload.indexId ||
+          gen.revisionId !== payload.revisionId ||
+          gen.generation !== payload.generation ||
+          gen.status !== 'COMPLETED' ||
+          gen.retentionStatus !== 'RETAINED'
+        ) {
+          throw new InvestigationProcessingError(
+            'GENERATION_NOT_AVAILABLE',
+            `Pinned RepositoryIndexGeneration ${payload.generationId} is no longer COMPLETED and RETAINED`,
+            false,
+          );
+        }
 
-      const genRows = await tx.$queryRaw<
-        Array<{
-          id: string;
-          indexId: string;
-          revisionId: string;
-          generation: number;
-          status: string;
-          retentionStatus: string;
-        }>
-      >`
-        SELECT
-          id,
-          index_id AS "indexId",
-          revision_id AS "revisionId",
-          generation,
-          status::text AS status,
-          retention_status::text AS "retentionStatus"
-        FROM repository_index_generations
-        WHERE id = ${payload.generationId}
-        FOR SHARE
-      `;
-      const gen = genRows[0];
-      if (
-        !gen ||
-        gen.indexId !== payload.indexId ||
-        gen.revisionId !== payload.revisionId ||
-        gen.generation !== payload.generation ||
-        gen.status !== 'COMPLETED' ||
-        gen.retentionStatus !== 'RETAINED'
-      ) {
-        throw new InvestigationProcessingError(
-          'GENERATION_NOT_AVAILABLE',
-          `Pinned RepositoryIndexGeneration ${payload.generationId} is no longer COMPLETED and RETAINED`,
-          false,
-        );
-      }
+        const lockedInvRows = await tx.$queryRaw<
+          Array<{ id: string; status: string; claimToken: string | null; leaseValid: boolean }>
+        >`
+          SELECT
+            id,
+            status::text AS status,
+            claim_token AS "claimToken",
+            (lease_expires_at IS NOT NULL AND lease_expires_at > NOW()) AS "leaseValid"
+          FROM investigations
+          WHERE id = ${payload.investigationId}
+          FOR UPDATE
+        `;
+        const lockedInv = lockedInvRows[0];
+        if (
+          !lockedInv ||
+          lockedInv.status !== 'RUNNING' ||
+          lockedInv.claimToken !== claimToken ||
+          !lockedInv.leaseValid
+        ) {
+          return null;
+        }
 
-      const lockedInvRows = await tx.$queryRaw<
-        Array<{ id: string; status: string; claimToken: string | null }>
-      >`
-        SELECT
-          id,
-          status::text AS status,
-          claim_token AS "claimToken"
-        FROM investigations
-        WHERE id = ${payload.investigationId}
-        FOR UPDATE
-      `;
-      const lockedInv = lockedInvRows[0];
-      if (!lockedInv || lockedInv.status !== 'RUNNING' || lockedInv.claimToken !== claimToken) {
-        return false;
-      }
+        // Remove stale evidence & localizations from any prior incomplete attempt
+        await tx.investigationEvidenceItem.deleteMany({
+          where: { investigationId: payload.investigationId },
+        });
+        await tx.investigationLocalization.deleteMany({
+          where: { investigationId: payload.investigationId },
+        });
 
-      await tx.investigationLocalization.deleteMany({
-        where: { investigationId: payload.investigationId },
-      });
-
-      if (localizationResult.candidates.length > 0) {
-        await tx.investigationLocalization.createMany({
-          data: localizationResult.candidates.map((cand) => ({
+        const seedsWithIds: EvidenceSeedInput[] = [];
+        const locRows = localizationResult.candidates.map((cand) => {
+          const id = randomUUID();
+          seedsWithIds.push({
+            localizationId: id,
+            symptomId: cand.symptomId,
+            symptomOrdinal: symptomOrdinalById.get(cand.symptomId) ?? 0,
+            localizationKey: cand.localizationKey,
+            symbolId: cand.symbolId,
+            filePath: cand.filePath,
+            startLine: cand.startLine,
+            startColumn: cand.startColumn,
+            score: cand.score,
+            certainty: cand.certainty,
+          });
+          return {
+            id,
             investigationId: payload.investigationId,
             symptomId: cand.symptomId,
             indexId: payload.indexId,
@@ -481,36 +564,268 @@ export async function processRepositoryInvestigation(
             ambiguityReason: cand.ambiguityReason,
             truncated: cand.truncated,
             evidenceGroupIdsJson: [...cand.evidenceGroupIds].sort(),
-          })),
+          };
         });
-      }
 
-      const updated = await tx.investigation.updateMany({
-        where: {
-          id: payload.investigationId,
-          status: 'RUNNING',
-          claimToken,
-        },
-        data: {
-          status: 'COMPLETED',
-          claimToken: null,
-          leaseExpiresAt: null,
-          queuedOutboxEventId: null,
-          localizationOutcome: localizationResult.outcome,
-          localizationTruncated: localizationResult.truncated,
-          localizationExhaustedBudgetsJson: sortedExhaustedBudgets,
-          errorCode: null,
-          errorMessage: null,
-          completedAt: new Date(),
-          durationMs,
-        },
-      });
+        for (const batch of chunkArray(locRows, EVIDENCE_PERSISTENCE_BATCH_SIZE)) {
+          await tx.investigationLocalization.createMany({ data: batch });
+        }
 
-      return updated.count === 1;
-    });
+        return seedsWithIds;
+      },
+      { maxWait: 5_000, timeout: finalizationTxTimeoutMs },
+    );
 
-    finalized = true;
+    if (persistedSeeds === null) {
+      throw new InvestigationFenceLostError();
+    }
+
+    clearTimeout(localizationTimeoutTimer);
+    checkControlState();
+
+    // Step C — Deterministic evidence construction outside database transactions
+    evidenceTimeoutTimer = setTimeout(() => {
+      if (finalized) return;
+      overallTimedOut = true;
+      timeoutPhase = 'EVIDENCE';
+      abortController.abort(
+        new InvestigationProcessingError(
+          'EVIDENCE_TIMEOUT',
+          `Investigation exceeded evidence timeout of ${evidenceTimeoutMs}ms`,
+          true,
+        ),
+      );
+    }, evidenceTimeoutMs);
+    if (typeof evidenceTimeoutTimer.unref === 'function') {
+      evidenceTimeoutTimer.unref();
+    }
+
+    const createEvLookup = options.deps?.createEvidenceLookup ?? createPrismaEvidenceLookup;
+    const runBuildEvidence = options.deps?.buildEvidence ?? buildInvestigationEvidence;
+
+    const evidenceResult: InvestigationEvidenceBuildResult = await runBuildEvidence(
+      {
+        investigationId: payload.investigationId,
+        repositoryId: payload.repositoryId,
+        revisionId: payload.revisionId,
+        indexId: payload.indexId,
+        generationId: payload.generationId,
+        generation: payload.generation,
+        claimToken,
+        symptoms: investigation.symptoms,
+        localizations: persistedSeeds,
+      },
+      createEvLookup(prisma),
+      {
+        ...(config.evidenceBudgets ? { budgets: config.evidenceBudgets } : {}),
+        signal: abortController.signal,
+      },
+    );
+
+    // Step D — Stop heartbeat, await in-flight renewal, check control state, then mark finalized
     await drainAndStopHeartbeat();
+    checkControlState();
+    finalized = true;
+
+    const durationMs = Math.max(0, Date.now() - startedMs);
+    const sortedExhaustedBudgets = [...localizationResult.exhaustedBudgets].sort();
+    const sortedEvidenceExhaustedBudgets = [...evidenceResult.evidenceExhaustedBudgets].sort();
+
+    const finalizedStatus = await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`
+          SELECT id
+          FROM repository_indexes
+          WHERE id = ${payload.indexId}
+          FOR UPDATE
+        `;
+
+        const genRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            indexId: string;
+            revisionId: string;
+            generation: number;
+            status: string;
+            retentionStatus: string;
+          }>
+        >`
+          SELECT
+            id,
+            index_id AS "indexId",
+            revision_id AS "revisionId",
+            generation,
+            status::text AS status,
+            retention_status::text AS "retentionStatus"
+          FROM repository_index_generations
+          WHERE id = ${payload.generationId}
+          FOR SHARE
+        `;
+        const gen = genRows[0];
+        if (
+          !gen ||
+          gen.indexId !== payload.indexId ||
+          gen.revisionId !== payload.revisionId ||
+          gen.generation !== payload.generation ||
+          gen.status !== 'COMPLETED' ||
+          gen.retentionStatus !== 'RETAINED'
+        ) {
+          throw new InvestigationProcessingError(
+            'GENERATION_NOT_AVAILABLE',
+            `Pinned RepositoryIndexGeneration ${payload.generationId} is no longer COMPLETED and RETAINED`,
+            false,
+          );
+        }
+
+        const lockedInvRows = await tx.$queryRaw<
+          Array<{ id: string; status: string; claimToken: string | null; leaseValid: boolean }>
+        >`
+          SELECT
+            id,
+            status::text AS status,
+            claim_token AS "claimToken",
+            (lease_expires_at IS NOT NULL AND lease_expires_at > NOW()) AS "leaseValid"
+          FROM investigations
+          WHERE id = ${payload.investigationId}
+          FOR UPDATE
+        `;
+        const lockedInv = lockedInvRows[0];
+        if (
+          !lockedInv ||
+          lockedInv.status !== 'RUNNING' ||
+          lockedInv.claimToken !== claimToken ||
+          !lockedInv.leaseValid
+        ) {
+          return false;
+        }
+
+        // Delete any stale evidence rows safely before inserting the new graph
+        await tx.investigationEvidenceItem.deleteMany({
+          where: { investigationId: payload.investigationId },
+        });
+
+        const itemIdByEvidenceKey = new Map<string, string>();
+        const itemRows = evidenceResult.items.map((item) => {
+          const id = randomUUID();
+          itemIdByEvidenceKey.set(item.evidenceKey, id);
+          return {
+            id,
+            investigationId: payload.investigationId,
+            indexId: payload.indexId,
+            generation: payload.generation,
+            evidenceKey: item.evidenceKey,
+            itemKind: item.itemKind,
+            factStatus: item.factStatus,
+            attributionSummary: item.attributionSummary,
+            hopDistance: item.hopDistance,
+            relevanceScore: item.relevanceScore,
+            label: item.label,
+            filePath: item.filePath,
+            externalPackage: item.externalPackage,
+            symbolId: item.symbolId,
+            diagnosticId: item.diagnosticId,
+            fileOutcomeId: item.fileOutcomeId,
+          };
+        });
+
+        for (const batch of chunkArray(itemRows, EVIDENCE_PERSISTENCE_BATCH_SIZE)) {
+          await tx.investigationEvidenceItem.createMany({ data: batch });
+        }
+
+        const edgeRows = evidenceResult.edges.map((edge) => {
+          const sourceItemId = itemIdByEvidenceKey.get(edge.sourceItemKey);
+          const targetItemId = itemIdByEvidenceKey.get(edge.targetItemKey);
+          if (!sourceItemId || !targetItemId) {
+            throw new InvestigationProcessingError(
+              'EVIDENCE_PERSISTENCE_INTEGRITY_ERROR',
+              `Missing item ID mapping for evidence edge ${edge.edgeKey}`,
+              false,
+            );
+          }
+          return {
+            id: randomUUID(),
+            investigationId: payload.investigationId,
+            indexId: payload.indexId,
+            generation: payload.generation,
+            edgeKey: edge.edgeKey,
+            sourceItemId,
+            targetItemId,
+            relationType: edge.relationType,
+            factStatus: edge.factStatus,
+            directionFromSeed: edge.directionFromSeed,
+            resolutionStatus: edge.resolutionStatus,
+            resolutionReason: edge.resolutionReason,
+            hopDistance: edge.hopDistance,
+            symbolEdgeId: edge.symbolEdgeId,
+            moduleEdgeId: edge.moduleEdgeId,
+          };
+        });
+
+        for (const batch of chunkArray(edgeRows, EVIDENCE_PERSISTENCE_BATCH_SIZE)) {
+          await tx.investigationEvidenceEdge.createMany({ data: batch });
+        }
+
+        const provenanceRows = evidenceResult.provenance.map((prov) => {
+          const evidenceItemId = itemIdByEvidenceKey.get(prov.evidenceItemKey);
+          if (!evidenceItemId) {
+            throw new InvestigationProcessingError(
+              'EVIDENCE_PERSISTENCE_INTEGRITY_ERROR',
+              `Missing item ID mapping for evidence provenance ${prov.provenanceKey}`,
+              false,
+            );
+          }
+          return {
+            id: randomUUID(),
+            investigationId: payload.investigationId,
+            indexId: payload.indexId,
+            generation: payload.generation,
+            evidenceItemId,
+            symptomId: prov.symptomId,
+            localizationId: prov.localizationId,
+            provenanceKey: prov.provenanceKey,
+            role: prov.role,
+            attributionCertainty: prov.attributionCertainty,
+            hopDistance: prov.hopDistance,
+          };
+        });
+
+        for (const batch of chunkArray(provenanceRows, EVIDENCE_PERSISTENCE_BATCH_SIZE)) {
+          await tx.investigationEvidenceProvenance.createMany({ data: batch });
+        }
+
+        if (options.deps?.onBeforeFinalizationCommit) {
+          await options.deps.onBeforeFinalizationCommit(tx);
+        }
+
+        const updated = await tx.investigation.updateMany({
+          where: {
+            id: payload.investigationId,
+            status: 'RUNNING',
+            claimToken,
+          },
+          data: {
+            status: 'COMPLETED',
+            claimToken: null,
+            leaseExpiresAt: null,
+            queuedOutboxEventId: null,
+            localizationOutcome: localizationResult.outcome,
+            localizationTruncated: localizationResult.truncated,
+            localizationExhaustedBudgetsJson: sortedExhaustedBudgets,
+            evidenceStatus: evidenceResult.evidenceStatus,
+            evidenceTruncated: evidenceResult.evidenceTruncated,
+            evidenceExhaustedBudgetsJson: sortedEvidenceExhaustedBudgets,
+            evidenceBuildDigest: evidenceResult.evidenceBuildDigest,
+            errorCode: null,
+            errorMessage: null,
+            completedAt: new Date(),
+            durationMs,
+          },
+        });
+
+        return updated.count === 1;
+      },
+      { maxWait: 5_000, timeout: finalizationTxTimeoutMs },
+    );
 
     if (!finalizedStatus) {
       logger.warn(logCtx, 'Investigation ownership lost before finalization; exiting cleanly');
@@ -523,15 +838,24 @@ export async function processRepositoryInvestigation(
         outcome: localizationResult.outcome,
         truncated: localizationResult.truncated,
         candidateCount: localizationResult.candidates.length,
+        evidenceStatus: evidenceResult.evidenceStatus,
+        evidenceTruncated: evidenceResult.evidenceTruncated,
+        evidenceItemCount: evidenceResult.items.length,
+        evidenceEdgeCount: evidenceResult.edges.length,
+        evidenceProvenanceCount: evidenceResult.provenance.length,
         durationMs,
       },
-      'Completed deterministic investigation localization',
+      'Completed deterministic investigation localization and evidence persistence',
     );
 
     return {
       status: 'completed',
       outcome: localizationResult.outcome,
       candidateCount: localizationResult.candidates.length,
+      evidenceStatus: evidenceResult.evidenceStatus,
+      evidenceItemCount: evidenceResult.items.length,
+      evidenceEdgeCount: evidenceResult.edges.length,
+      evidenceProvenanceCount: evidenceResult.provenance.length,
     };
   } catch (err) {
     finalized = true;
@@ -560,23 +884,33 @@ export async function processRepositoryInvestigation(
       !isShutdown &&
       (callerCancelled ||
         (err instanceof InvestigationProcessingError && err.cancelled) ||
-        err instanceof LocalizationCancelledError);
+        err instanceof LocalizationCancelledError ||
+        (err instanceof EvidenceCancelledError && !overallTimedOut));
 
     const isRetryable =
       isShutdown ||
       (!isCancelled &&
         !(err instanceof UnrecoverableError) &&
         !(err instanceof LocalizationPinError) &&
+        !(err instanceof EvidencePinError) &&
+        !(err instanceof EvidenceIntegrityError) &&
         (!(err instanceof InvestigationProcessingError) || err.retryable));
 
     const errorCode =
-      err instanceof InvestigationProcessingError || err instanceof LocalizationPinError
+      err instanceof InvestigationProcessingError ||
+      err instanceof LocalizationPinError ||
+      err instanceof EvidencePinError ||
+      err instanceof EvidenceIntegrityError
         ? err.code
         : isShutdown
           ? 'INVESTIGATION_WORKER_SHUTDOWN'
           : isCancelled
             ? 'INVESTIGATION_CANCELLED'
-            : 'INVESTIGATION_PROCESSING_ERROR';
+            : overallTimedOut
+              ? (timeoutPhase as 'LOCALIZATION' | 'EVIDENCE') === 'EVIDENCE'
+                ? 'EVIDENCE_TIMEOUT'
+                : 'INVESTIGATION_TIMEOUT'
+              : 'INVESTIGATION_PROCESSING_ERROR';
 
     const message = (
       err instanceof Error ? err.message : 'Unknown investigation processing error'

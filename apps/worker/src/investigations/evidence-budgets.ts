@@ -8,6 +8,7 @@ export interface EvidenceBudgets {
   quantumPageSize: number;
   maxEvidenceItems: number;
   maxEvidenceEdges: number;
+  maxEvidenceProvenance: number;
   maxModuleEdgesPerFile: number;
   maxDiagnosticsPerFile: number;
   maxDbRoundTrips: number;
@@ -21,6 +22,7 @@ export const DEFAULT_EVIDENCE_BUDGETS: EvidenceBudgets = {
   quantumPageSize: 25,
   maxEvidenceItems: 500,
   maxEvidenceEdges: 1_000,
+  maxEvidenceProvenance: 5_000,
   maxModuleEdgesPerFile: 25,
   maxDiagnosticsPerFile: 20,
   maxDbRoundTrips: 100,
@@ -31,6 +33,7 @@ export interface EvidenceBudgetStats {
   dbRoundTrips: number;
   retainedItems: number;
   retainedEdges: number;
+  retainedProvenance: number;
   exhaustedBudgets: EvidenceExhaustedBudget[];
 }
 
@@ -46,6 +49,7 @@ export class EvidenceBudgetTracker {
   private dbRoundTrips = 0;
   private retainedItems = 0;
   private retainedEdges = 0;
+  private retainedProvenance = 0;
   private readonly exhaustedBudgets = new Set<EvidenceExhaustedBudget>();
 
   constructor(readonly limits: EvidenceBudgets = DEFAULT_EVIDENCE_BUDGETS) {}
@@ -105,12 +109,25 @@ export class EvidenceBudgetTracker {
     this.retainedEdges += 1;
   }
 
+  canAddProvenance(): boolean {
+    if (this.retainedProvenance >= this.limits.maxEvidenceProvenance) {
+      this.exhaustedBudgets.add('MAX_EVIDENCE_PROVENANCE');
+      return false;
+    }
+    return true;
+  }
+
+  recordAddedProvenance(): void {
+    this.retainedProvenance += 1;
+  }
+
   getStats(): EvidenceBudgetStats {
     return {
       ownershipRoundTrips: this.ownershipRoundTrips,
       dbRoundTrips: this.dbRoundTrips,
       retainedItems: this.retainedItems,
       retainedEdges: this.retainedEdges,
+      retainedProvenance: this.retainedProvenance,
       exhaustedBudgets: [...this.exhaustedBudgets].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     };
   }

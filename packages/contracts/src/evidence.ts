@@ -72,6 +72,7 @@ export const EvidenceExhaustedBudgetSchema = z.enum([
   'MAX_MODULE_EDGES_PER_FILE',
   'MAX_DIAGNOSTICS_PER_FILE',
   'MAX_EVIDENCE_DB_ROUND_TRIPS',
+  'MAX_EVIDENCE_PROVENANCE',
 ]);
 export type EvidenceExhaustedBudget = z.infer<typeof EvidenceExhaustedBudgetSchema>;
 

@@ -430,7 +430,7 @@ export async function recoverExpiredInvestigations(
       FROM investigations
       WHERE status = 'RUNNING'
         AND lease_expires_at IS NOT NULL
-        AND lease_expires_at < NOW()
+        AND lease_expires_at <= NOW()
       ORDER BY lease_expires_at ASC
       LIMIT ${batchSize}
       FOR UPDATE SKIP LOCKED

@@ -14,7 +14,11 @@ import {
 } from '../outbox/dispatcher.js';
 import { recoverExpiredInvestigations } from '../outbox/recovery.js';
 import { ActiveLeaseHeldError } from './repository-ingestion.js';
-import { processRepositoryInvestigation } from './repository-investigation.js';
+import {
+  processRepositoryInvestigation,
+  renewInvestigationLease,
+} from './repository-investigation.js';
+import { buildInvestigationEvidence } from '../investigations/evidence-builder.js';
 
 const DB_URL =
   process.env['DATABASE_URL'] ??
@@ -847,5 +851,414 @@ describe('repository-investigation lifecycle & persistence PostgreSQL integratio
     });
     // Initial evt + 1 recovery evt = 2 (no duplicate from losing shutdown handler)
     expect(f2OutboxCount).toBe(2);
+  });
+
+  it('persists full evidence graph atomically and matches builder summary, counts, digest, and FKs', async () => {
+    const f = await seedInvestigationFixture('verifySignature');
+
+    const res = await processRepositoryInvestigation(
+      {
+        id: 'ev-full-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f.investigationId,
+          repositoryId: f.repoId,
+          revisionId: f.revId,
+          indexId: f.indexId,
+          generationId: f.genId,
+          generation: 1,
+          outboxEventId: f.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+    );
+
+    expect(res.status).toBe('completed');
+    expect(res.evidenceStatus).toBe('COMPLETE');
+    expect(res.evidenceItemCount).toBeGreaterThan(0);
+
+    const inv = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f.investigationId },
+      include: {
+        evidenceItems: true,
+        evidenceEdges: true,
+        evidenceProvenance: true,
+      },
+    });
+
+    expect(inv.status).toBe('COMPLETED');
+    expect(inv.evidenceStatus).toBe('COMPLETE');
+    expect(inv.evidenceTruncated).toBe(false);
+    expect(inv.evidenceExhaustedBudgetsJson).toEqual([]);
+    expect(inv.evidenceBuildDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(inv.evidenceItems).toHaveLength(res.evidenceItemCount!);
+    expect(inv.evidenceEdges).toHaveLength(res.evidenceEdgeCount!);
+    expect(inv.evidenceProvenance).toHaveLength(res.evidenceProvenanceCount!);
+
+    const itemIds = new Set(inv.evidenceItems.map((i) => i.id));
+    for (const edge of inv.evidenceEdges) {
+      expect(itemIds.has(edge.sourceItemId)).toBe(true);
+      expect(itemIds.has(edge.targetItemId)).toBe(true);
+    }
+    const provKeys = new Set(inv.evidenceProvenance.map((p) => p.provenanceKey));
+    expect(provKeys.size).toBe(inv.evidenceProvenance.length);
+    for (const prov of inv.evidenceProvenance) {
+      expect(itemIds.has(prov.evidenceItemId)).toBe(true);
+      expect(prov.symptomId).toBe(f.symptomId);
+    }
+  });
+
+  it('rolls back all evidence rows atomically if finalization fails after item insertion begins', async () => {
+    const f = await seedInvestigationFixture('verifySignature');
+
+    const res = await processRepositoryInvestigation(
+      {
+        id: 'ev-rollback-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f.investigationId,
+          repositoryId: f.repoId,
+          revisionId: f.revId,
+          indexId: f.indexId,
+          generationId: f.genId,
+          generation: 1,
+          outboxEventId: f.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        deps: {
+          onBeforeFinalizationCommit: async (tx) => {
+            const countInsideTx = await tx.investigationEvidenceItem.count({
+              where: { investigationId: f.investigationId },
+            });
+            expect(countInsideTx).toBeGreaterThan(0);
+            throw new Error('simulated_mid_finalization_crash');
+          },
+        },
+      },
+    );
+
+    expect(res).toEqual({ status: 'requeued', reason: 'INVESTIGATION_PROCESSING_ERROR' });
+
+    const [itemCount, edgeCount, provCount, inv] = await Promise.all([
+      prisma.investigationEvidenceItem.count({ where: { investigationId: f.investigationId } }),
+      prisma.investigationEvidenceEdge.count({ where: { investigationId: f.investigationId } }),
+      prisma.investigationEvidenceProvenance.count({
+        where: { investigationId: f.investigationId },
+      }),
+      prisma.investigation.findUniqueOrThrow({ where: { id: f.investigationId } }),
+    ]);
+
+    expect(itemCount).toBe(0);
+    expect(edgeCount).toBe(0);
+    expect(provCount).toBe(0);
+    expect(inv.status).toBe('QUEUED');
+    expect(inv.evidenceStatus).toBeNull();
+    expect(inv.evidenceBuildDigest).toBeNull();
+  });
+
+  it('rejects stale claim, expired lease, exact <= NOW() boundary, and PURGING generation before finalization', async () => {
+    // 1. Stale claim before finalization
+    const f1 = await seedInvestigationFixture('verifySignature');
+    const staleRes = await processRepositoryInvestigation(
+      {
+        id: 'ev-stale-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f1.investigationId,
+          repositoryId: f1.repoId,
+          revisionId: f1.revId,
+          indexId: f1.indexId,
+          generationId: f1.genId,
+          generation: 1,
+          outboxEventId: f1.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        deps: {
+          buildEvidence: async (input, lookup, opts) => {
+            const built = await buildInvestigationEvidence(input, lookup, opts);
+            await prisma.investigation.update({
+              where: { id: f1.investigationId },
+              data: { claimToken: 'hijacked-claim-token' },
+            });
+            return built;
+          },
+        },
+      },
+    );
+    expect(staleRes).toEqual({ status: 'skipped', reason: 'lease_lost' });
+    expect(
+      await prisma.investigationEvidenceItem.count({
+        where: { investigationId: f1.investigationId },
+      }),
+    ).toBe(0);
+
+    // 2. Expired lease (DB NOW()) before finalization without recovery having run
+    const f2 = await seedInvestigationFixture('verifySignature');
+    const expRes = await processRepositoryInvestigation(
+      {
+        id: 'ev-exp-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f2.investigationId,
+          repositoryId: f2.repoId,
+          revisionId: f2.revId,
+          indexId: f2.indexId,
+          generationId: f2.genId,
+          generation: 1,
+          outboxEventId: f2.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        deps: {
+          buildEvidence: async (input, lookup, opts) => {
+            const built = await buildInvestigationEvidence(input, lookup, opts);
+            await prisma.$executeRaw`
+              UPDATE investigations
+              SET lease_expires_at = NOW() - INTERVAL '1 second'
+              WHERE id = ${f2.investigationId}
+            `;
+            return built;
+          },
+        },
+      },
+    );
+    expect(expRes).toEqual({ status: 'skipped', reason: 'lease_lost' });
+    expect(
+      await prisma.investigationEvidenceItem.count({
+        where: { investigationId: f2.investigationId },
+      }),
+    ).toBe(0);
+
+    // 3. Exact lease boundary: lease_expires_at <= NOW() cannot be renewed and IS recovered
+    await prisma.$executeRaw`
+      UPDATE investigations
+      SET lease_expires_at = NOW()
+      WHERE id = ${f2.investigationId}
+    `;
+    const currentF2 = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f2.investigationId },
+      select: { claimToken: true },
+    });
+    const renewed = await renewInvestigationLease(prisma, {
+      investigationId: f2.investigationId,
+      claimToken: currentF2.claimToken!,
+      leaseMs: 60_000,
+    });
+    expect(renewed).toBe(false);
+    const recoveredF2 = await recoverExpiredInvestigations(prisma, logger);
+    expect(recoveredF2.some((r) => r.id === f2.investigationId && r.outcome === 'QUEUED')).toBe(
+      true,
+    );
+
+    // 4. Generation enters PURGING before finalization
+    const f3 = await seedInvestigationFixture('verifySignature');
+    const purgeRes = await processRepositoryInvestigation(
+      {
+        id: 'ev-purge-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f3.investigationId,
+          repositoryId: f3.repoId,
+          revisionId: f3.revId,
+          indexId: f3.indexId,
+          generationId: f3.genId,
+          generation: 1,
+          outboxEventId: f3.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        deps: {
+          buildEvidence: async (input, lookup, opts) => {
+            const built = await buildInvestigationEvidence(input, lookup, opts);
+            await prisma.repositoryIndexGeneration.update({
+              where: { id: f3.genId },
+              data: { retentionStatus: 'PURGING', purgeStartedAt: new Date() },
+            });
+            return built;
+          },
+        },
+      },
+    );
+    expect(purgeRes).toEqual({ status: 'failed', reason: 'GENERATION_NOT_AVAILABLE' });
+    expect(
+      await prisma.investigationEvidenceItem.count({
+        where: { investigationId: f3.investigationId },
+      }),
+    ).toBe(0);
+  });
+
+  it('handles retry cleanup, shutdown/cancel during evidence build, provenance cap, and DB completion invariants', async () => {
+    // 1. Shutdown during evidence build -> QUEUED, 0 evidence rows; then retry succeeds cleanly
+    const f1 = await seedInvestigationFixture('verifySignature');
+    const shutCtrl = new AbortController();
+    const shutRes = await processRepositoryInvestigation(
+      {
+        id: 'ev-shut-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f1.investigationId,
+          repositoryId: f1.repoId,
+          revisionId: f1.revId,
+          indexId: f1.indexId,
+          generationId: f1.genId,
+          generation: 1,
+          outboxEventId: f1.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        shutdownSignal: shutCtrl.signal,
+        deps: {
+          buildEvidence: async (input, lookup, opts) => {
+            shutCtrl.abort();
+            return buildInvestigationEvidence(input, lookup, opts);
+          },
+        },
+      },
+    );
+    expect(shutRes).toEqual({ status: 'requeued', reason: 'INVESTIGATION_WORKER_SHUTDOWN' });
+    expect(
+      await prisma.investigationEvidenceItem.count({
+        where: { investigationId: f1.investigationId },
+      }),
+    ).toBe(0);
+
+    // Add a symbol edge so evidence construction attempts >= 2 provenance rows and hits cap=1
+    await prisma.repositorySymbolEdge.create({
+      data: {
+        indexId: f1.indexId,
+        generation: 1,
+        edgeId: sha64(`edge-prov-cap-${f1.investigationId}`),
+        edgeKind: 'CALLS',
+        sourceFilePath: 'src/auth/verify.ts',
+        sourceSymbolId: f1.exactSymId,
+        targetFilePath: 'src/hot/pool.ts',
+        targetSymbolId: sha64(`hot-${f1.repoId}-0`),
+        rawName: 'commonHot',
+        resolutionStatus: 'RESOLVED_INTERNAL',
+        startLine: 12,
+        startColumn: 3,
+        endLine: 12,
+        endColumn: 12,
+        semanticSource: 'TS_COMPILER_API',
+      },
+    });
+
+    const invAfterShut = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f1.investigationId },
+    });
+    const retryRes = await processRepositoryInvestigation(
+      {
+        id: 'ev-retry-2',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f1.investigationId,
+          repositoryId: f1.repoId,
+          revisionId: f1.revId,
+          indexId: f1.indexId,
+          generationId: f1.genId,
+          generation: 1,
+          outboxEventId: invAfterShut.queuedOutboxEventId!,
+        },
+      },
+      prisma,
+      logger,
+      {
+        config: {
+          evidenceBudgets: { maxEvidenceProvenance: 1 },
+        },
+      },
+    );
+    expect(retryRes.status).toBe('completed');
+    expect(retryRes.evidenceStatus).toBe('PARTIAL');
+    expect(retryRes.evidenceProvenanceCount).toBe(1);
+
+    const invCompleted = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f1.investigationId },
+    });
+    expect(invCompleted.evidenceTruncated).toBe(true);
+    expect(invCompleted.evidenceExhaustedBudgetsJson).toEqual(['MAX_EVIDENCE_PROVENANCE']);
+
+    // 2. Explicit cancel during evidence build -> CANCELLED, 0 evidence rows
+    const f2 = await seedInvestigationFixture('verifySignature');
+    const cancelCtrl = new AbortController();
+    const cancelRes = await processRepositoryInvestigation(
+      {
+        id: 'ev-cancel-1',
+        data: {
+          schemaVersion: INVESTIGATION_CONTRACT_VERSION,
+          investigationId: f2.investigationId,
+          repositoryId: f2.repoId,
+          revisionId: f2.revId,
+          indexId: f2.indexId,
+          generationId: f2.genId,
+          generation: 1,
+          outboxEventId: f2.outboxEventId,
+        },
+      },
+      prisma,
+      logger,
+      {
+        signal: cancelCtrl.signal,
+        deps: {
+          buildEvidence: async (input, lookup, opts) => {
+            cancelCtrl.abort();
+            return buildInvestigationEvidence(input, lookup, opts);
+          },
+        },
+      },
+    );
+    expect(cancelRes).toEqual({ status: 'cancelled', reason: 'INVESTIGATION_CANCELLED' });
+    const invCancelled = await prisma.investigation.findUniqueOrThrow({
+      where: { id: f2.investigationId },
+    });
+    expect(invCancelled.status).toBe('CANCELLED');
+    expect(invCancelled.evidenceStatus).toBeNull();
+
+    // 3. DB trigger rejects transition to COMPLETED without evidence_status / valid budget enum
+    const f3 = await seedInvestigationFixture('verifySignature');
+    await expect(
+      prisma.$executeRaw`
+        UPDATE investigations
+        SET
+          status = 'COMPLETED',
+          queued_outbox_event_id = NULL,
+          claim_token = NULL,
+          lease_expires_at = NULL,
+          completed_at = NOW(),
+          localization_outcome = 'EXACT'
+        WHERE id = ${f3.investigationId}
+      `,
+    ).rejects.toThrow();
+
+    await expect(
+      prisma.$executeRaw`
+        UPDATE investigations
+        SET
+          status = 'COMPLETED',
+          queued_outbox_event_id = NULL,
+          claim_token = NULL,
+          lease_expires_at = NULL,
+          completed_at = NOW(),
+          localization_outcome = 'EXACT',
+          evidence_status = 'PARTIAL',
+          evidence_truncated = true,
+          evidence_exhausted_budgets_json = '["BOGUS_BUDGET"]'::jsonb,
+          evidence_build_digest = ${'a'.repeat(64)}
+        WHERE id = ${f3.investigationId}
+      `,
+    ).rejects.toThrow();
   });
 });

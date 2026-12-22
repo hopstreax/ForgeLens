@@ -262,7 +262,11 @@ export async function buildInvestigationEvidence(
       existing.hopDistance = Math.min(existing.hopDistance, prov.hopDistance);
       return;
     }
+    if (!tracker.canAddProvenance()) {
+      return;
+    }
     provenanceByKey.set(prov.provenanceKey, prov);
+    tracker.recordAddedProvenance();
   }
 
   async function ensureIncludedFiles(paths: readonly string[]): Promise<boolean> {
