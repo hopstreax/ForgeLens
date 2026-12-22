@@ -197,5 +197,31 @@ describe('evidence contracts', () => {
       evidenceKey: 'c'.repeat(64),
     });
     expect(symCursor.endpoint).toBe('SYMPTOM_EVIDENCE');
+
+    expect(() => EvidenceItemCursorSchema.parse({ ...itemCursor, extra: 'tampered' })).toThrow();
+    expect(() =>
+      EvidenceItemCursorSchema.parse({
+        ...itemCursor,
+        filters: { ...itemCursor.filters, extraFilter: true },
+      }),
+    ).toThrow();
+    expect(() => EvidenceEdgeCursorSchema.parse({ ...edgeCursor, extra: 'tampered' })).toThrow();
+    expect(() => SymptomEvidenceCursorSchema.parse({ ...symCursor, extra: 'tampered' })).toThrow();
+
+    expect(() =>
+      EvidenceItemCursorSchema.parse({ ...itemCursor, extra: 'tampered' }),
+    ).toThrow();
+    expect(() =>
+      EvidenceItemCursorSchema.parse({
+        ...itemCursor,
+        filters: { ...itemCursor.filters, extraFilter: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      EvidenceEdgeCursorSchema.parse({ ...edgeCursor, extra: 'tampered' }),
+    ).toThrow();
+    expect(() =>
+      SymptomEvidenceCursorSchema.parse({ ...symCursor, extra: 'tampered' }),
+    ).toThrow();
   });
 });

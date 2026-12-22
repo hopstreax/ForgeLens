@@ -12,7 +12,9 @@ import {
   MAX_INLINE_PROVENANCE_PER_ITEM,
 } from '@forgelens/contracts';
 import { createPrismaClient, type PrismaClient } from '@forgelens/database';
+import { createLogger } from '@forgelens/logger';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../../app.js';
 import {
   encodeEvidenceCursor,
   getInvestigationSummary,
@@ -729,5 +731,254 @@ describe('evidence-read.service PostgreSQL integration', () => {
         query: { limit: 10, cursor: symCursorForSym1 },
       }),
     ).rejects.toMatchObject({ statusCode: 400, code: 'INVALID_CURSOR' });
+  });
+
+  describe('Fastify HTTP app.inject end-to-end over PostgreSQL', () => {
+    const httpLogger = createLogger({
+      service: 'api-evidence-http-int-test',
+      level: 'silent',
+      env: 'test',
+    });
+
+    it('serves all four GET endpoints end-to-end with pagination, filters, empty pages, and pinned generation', async () => {
+      const f = await seedEvidenceFixture();
+      const app = buildApp({ logger: httpLogger, prisma });
+
+      try {
+        // 1. Summary endpoint
+        const sumRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}`,
+        });
+        expect(sumRes.statusCode).toBe(200);
+        const sumBody = GetInvestigationResponseSchema.parse(sumRes.json());
+        expect(sumBody.investigation.generation).toBe(1);
+        expect(sumBody.investigation.evidenceCounts).toEqual({
+          items: 5,
+          edges: 4,
+          provenance: 31,
+        });
+        expect(sumBody.investigation).not.toHaveProperty('claimToken');
+        expect(sumBody.investigation).not.toHaveProperty('queuedOutboxEventId');
+
+        // 2. Evidence items multi-page pagination
+        const itemPage1Res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?limit=2`,
+        });
+        expect(itemPage1Res.statusCode).toBe(200);
+        const itemPage1 = ListEvidenceItemsResponseSchema.parse(itemPage1Res.json());
+        expect(itemPage1.generation).toBe(1);
+        expect(itemPage1.hasMore).toBe(true);
+        expect(itemPage1.items).toHaveLength(2);
+        expect(itemPage1.items[0]!.provenanceCount).toBe(30);
+        expect(itemPage1.items[0]!.provenanceTruncated).toBe(true);
+        expect(itemPage1.items[0]!.provenance).toHaveLength(MAX_INLINE_PROVENANCE_PER_ITEM);
+
+        const itemPage2Res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?limit=2&cursor=${encodeURIComponent(itemPage1.nextCursor!)}`,
+        });
+        const itemPage2 = ListEvidenceItemsResponseSchema.parse(itemPage2Res.json());
+        const itemPage3Res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?limit=2&cursor=${encodeURIComponent(itemPage2.nextCursor!)}`,
+        });
+        const itemPage3 = ListEvidenceItemsResponseSchema.parse(itemPage3Res.json());
+        expect(itemPage3.hasMore).toBe(false);
+        expect(itemPage3.nextCursor).toBeNull();
+        const collectedItemKeys = [...itemPage1.items, ...itemPage2.items, ...itemPage3.items].map(
+          (i) => i.evidenceKey,
+        );
+        expect(new Set(collectedItemKeys).size).toBe(5);
+
+        // Item filters & empty page
+        const filteredItemsRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?itemKind=SYMBOL&factStatus=VERIFIED_PRESENT&attributionSummary=EXACT_SEED&hopDistance=0`,
+        });
+        expect(filteredItemsRes.statusCode).toBe(200);
+        const filteredItems = ListEvidenceItemsResponseSchema.parse(filteredItemsRes.json());
+        expect(filteredItems.items).toHaveLength(1);
+        expect(filteredItems.items[0]!.evidenceKey).toBe(f.itemKeys[0]);
+
+        const emptyItemsRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?itemKind=EXTERNAL_PACKAGE`,
+        });
+        expect(emptyItemsRes.statusCode).toBe(200);
+        const emptyItems = ListEvidenceItemsResponseSchema.parse(emptyItemsRes.json());
+        expect(emptyItems.items).toEqual([]);
+        expect(emptyItems.hasMore).toBe(false);
+        expect(emptyItems.nextCursor).toBeNull();
+
+        // 3. Evidence edges multi-page pagination, filters & empty page
+        const edgePage1Res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/edges?limit=2&relationType=CALLS&factStatus=VERIFIED_PRESENT&directionFromSeed=OUTGOING`,
+        });
+        expect(edgePage1Res.statusCode).toBe(200);
+        const edgePage1 = ListEvidenceEdgesResponseSchema.parse(edgePage1Res.json());
+        expect(edgePage1.generation).toBe(1);
+        expect(edgePage1.hasMore).toBe(true);
+        expect(edgePage1.edges[0]!.sourceItemKey).toBe(f.itemKeys[0]);
+
+        const edgePage2Res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/edges?limit=2&relationType=CALLS&factStatus=VERIFIED_PRESENT&directionFromSeed=OUTGOING&cursor=${encodeURIComponent(edgePage1.nextCursor!)}`,
+        });
+        const edgePage2 = ListEvidenceEdgesResponseSchema.parse(edgePage2Res.json());
+        expect(edgePage2.hasMore).toBe(false);
+        expect(edgePage2.nextCursor).toBeNull();
+        expect(new Set([...edgePage1.edges, ...edgePage2.edges].map((e) => e.edgeKey)).size).toBe(
+          4,
+        );
+
+        const emptyEdgesRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/edges?relationType=EXTENDS`,
+        });
+        expect(emptyEdgesRes.statusCode).toBe(200);
+        const emptyEdges = ListEvidenceEdgesResponseSchema.parse(emptyEdgesRes.json());
+        expect(emptyEdges.edges).toEqual([]);
+        expect(emptyEdges.hasMore).toBe(false);
+        expect(emptyEdges.nextCursor).toBeNull();
+
+        // 4. Symptom evidence endpoint (no provenance leaked from sym2)
+        const symRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/symptoms/${f.sym1Id}/evidence?limit=10`,
+        });
+        expect(symRes.statusCode).toBe(200);
+        const symBody = ListSymptomEvidenceResponseSchema.parse(symRes.json());
+        expect(symBody.generation).toBe(1);
+        expect(symBody.items).toHaveLength(2);
+        expect(symBody.items[0]!.provenanceCount).toBe(2);
+        expect(symBody.items[0]!.provenance.every((p) => p.symptomId === f.sym1Id)).toBe(true);
+        expect(symBody.items[0]!.provenance[0]!.localization?.localizationId).toBeDefined();
+        expect(symBody.items[1]!.provenance[0]!.localization).toBeNull();
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('rejects malformed, strict-unknown-field, and cross-context cursors and enforces lifecycle/scope HTTP status codes', async () => {
+      const f = await seedEvidenceFixture();
+      const app = buildApp({ logger: httpLogger, prisma });
+
+      try {
+        const p1Res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?limit=2`,
+        });
+        const p1Cursor = ListEvidenceItemsResponseSchema.parse(p1Res.json()).nextCursor!;
+        const decodedP1 = JSON.parse(Buffer.from(p1Cursor, 'base64url').toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+
+        const invalidCursorUrls = [
+          `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?cursor=bad-cursor!!!`,
+          `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?cursor=${encodeEvidenceCursor({ ...decodedP1, extraField: true })}`,
+          `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/edges?cursor=${encodeURIComponent(p1Cursor)}`,
+          `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/evidence/items?cursor=${encodeEvidenceCursor({ ...decodedP1, investigationId: randomUUID() })}`,
+          `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/symptoms/${f.sym2Id}/evidence?cursor=${encodeEvidenceCursor(
+            {
+              v: 1,
+              endpoint: 'SYMPTOM_EVIDENCE',
+              investigationId: f.investigationId,
+              symptomId: f.sym1Id,
+              filters: { itemKind: null, factStatus: null },
+              hopDistance: 0,
+              relevanceScore: 1000,
+              evidenceKey: f.itemKeys[0]!,
+            },
+          )}`,
+        ];
+
+        for (const url of invalidCursorUrls) {
+          const r = await app.inject({ method: 'GET', url });
+          expect(r.statusCode).toBe(400);
+          expect(r.json().error.code).toBe('INVALID_CURSOR');
+        }
+
+        // Cross-repo & missing -> 404
+        for (const url of [
+          `/api/v1/repositories/${f.otherRepoId}/investigations/${f.investigationId}`,
+          `/api/v1/repositories/${f.otherRepoId}/investigations/${f.investigationId}/evidence/items`,
+          `/api/v1/repositories/${f.repoId}/investigations/${randomUUID()}/evidence/edges`,
+        ]) {
+          const r = await app.inject({ method: 'GET', url });
+          expect(r.statusCode).toBe(404);
+          expect(r.json().error.code).toBe('INVESTIGATION_NOT_FOUND');
+        }
+
+        const wrongSymRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/repositories/${f.repoId}/investigations/${f.investigationId}/symptoms/${randomUUID()}/evidence`,
+        });
+        expect(wrongSymRes.statusCode).toBe(404);
+        expect(wrongSymRes.json().error.code).toBe('SYMPTOM_NOT_FOUND');
+
+        // Lifecycle guards: QUEUED, RUNNING, FAILED, CANCELLED
+        const baseInv = await prisma.investigation.findUniqueOrThrow({
+          where: { id: f.investigationId },
+        });
+        const lifecycleCases = [
+          { status: 'QUEUED' as const, code: 'EVIDENCE_NOT_READY' },
+          { status: 'RUNNING' as const, code: 'EVIDENCE_NOT_READY' },
+          { status: 'FAILED' as const, code: 'EVIDENCE_UNAVAILABLE' },
+          { status: 'CANCELLED' as const, code: 'EVIDENCE_UNAVAILABLE' },
+        ];
+
+        for (const lc of lifecycleCases) {
+          const invId = randomUUID();
+          const symId = randomUUID();
+          await prisma.investigation.create({
+            data: {
+              id: invId,
+              repositoryId: f.repoId,
+              revisionId: baseInv.revisionId,
+              indexId: f.indexId,
+              generationId: f.gen1Id,
+              generation: 1,
+              idempotencyKey: `lc-${lc.status}-${invId}`,
+              requestDigest: sha64(`lc-${invId}`),
+              bugReport: lc.status,
+              status: lc.status,
+              attemptCount: lc.status === 'QUEUED' ? 0 : 1,
+              queuedOutboxEventId: lc.status === 'QUEUED' ? randomUUID() : null,
+              claimToken: lc.status === 'RUNNING' ? randomUUID() : null,
+              leaseExpiresAt: lc.status === 'RUNNING' ? new Date(Date.now() + 60_000) : null,
+              startedAt: lc.status === 'QUEUED' ? null : new Date(),
+              completedAt: lc.status === 'FAILED' || lc.status === 'CANCELLED' ? new Date() : null,
+              errorCode: lc.status === 'FAILED' ? 'ERR' : null,
+              symptoms: {
+                create: { id: symId, ordinal: 0, description: 's' },
+              },
+            },
+          });
+
+          const sumRes = await app.inject({
+            method: 'GET',
+            url: `/api/v1/repositories/${f.repoId}/investigations/${invId}`,
+          });
+          expect(sumRes.statusCode).toBe(200);
+          expect(sumRes.json().investigation.status).toBe(lc.status);
+          expect(sumRes.json().investigation.evidenceCounts).toBeNull();
+
+          for (const suffix of ['evidence/items', 'evidence/edges', `symptoms/${symId}/evidence`]) {
+            const evRes = await app.inject({
+              method: 'GET',
+              url: `/api/v1/repositories/${f.repoId}/investigations/${invId}/${suffix}`,
+            });
+            expect(evRes.statusCode).toBe(409);
+            expect(evRes.json().error.code).toBe(lc.code);
+          }
+        }
+      } finally {
+        await app.close();
+      }
+    });
   });
 });

@@ -318,49 +318,61 @@ export const ListSymptomEvidenceQuerySchema = z.object({
 });
 export type ListSymptomEvidenceQuery = z.infer<typeof ListSymptomEvidenceQuerySchema>;
 
-export const EvidenceItemCursorSchema = z.object({
-  v: z.literal(1),
-  endpoint: z.literal('EVIDENCE_ITEMS'),
-  investigationId: z.string().uuid(),
-  filters: z.object({
-    itemKind: EvidenceItemKindSchema.nullable(),
-    factStatus: RepositoryFactStatusSchema.nullable(),
-    attributionSummary: SymptomAttributionCertaintySchema.nullable(),
-    hopDistance: z.number().int().min(0).nullable(),
-  }),
-  hopDistance: z.number().int().min(0),
-  relevanceScore: z.number().int().min(0),
-  evidenceKey: Sha256HexSchema,
-});
+export const EvidenceItemCursorSchema = z
+  .object({
+    v: z.literal(1),
+    endpoint: z.literal('EVIDENCE_ITEMS'),
+    investigationId: z.string().uuid(),
+    filters: z
+      .object({
+        itemKind: EvidenceItemKindSchema.nullable(),
+        factStatus: RepositoryFactStatusSchema.nullable(),
+        attributionSummary: SymptomAttributionCertaintySchema.nullable(),
+        hopDistance: z.number().int().min(0).nullable(),
+      })
+      .strict(),
+    hopDistance: z.number().int().min(0),
+    relevanceScore: z.number().int().min(0),
+    evidenceKey: Sha256HexSchema,
+  })
+  .strict();
 export type EvidenceItemCursor = z.infer<typeof EvidenceItemCursorSchema>;
 
-export const EvidenceEdgeCursorSchema = z.object({
-  v: z.literal(1),
-  endpoint: z.literal('EVIDENCE_EDGES'),
-  investigationId: z.string().uuid(),
-  filters: z.object({
-    relationType: EvidenceRelationTypeSchema.nullable(),
-    factStatus: RepositoryFactStatusSchema.nullable(),
-    directionFromSeed: EvidenceDirectionSchema.nullable(),
-  }),
-  hopDistance: z.number().int().min(0),
-  edgeKey: Sha256HexSchema,
-});
+export const EvidenceEdgeCursorSchema = z
+  .object({
+    v: z.literal(1),
+    endpoint: z.literal('EVIDENCE_EDGES'),
+    investigationId: z.string().uuid(),
+    filters: z
+      .object({
+        relationType: EvidenceRelationTypeSchema.nullable(),
+        factStatus: RepositoryFactStatusSchema.nullable(),
+        directionFromSeed: EvidenceDirectionSchema.nullable(),
+      })
+      .strict(),
+    hopDistance: z.number().int().min(0),
+    edgeKey: Sha256HexSchema,
+  })
+  .strict();
 export type EvidenceEdgeCursor = z.infer<typeof EvidenceEdgeCursorSchema>;
 
-export const SymptomEvidenceCursorSchema = z.object({
-  v: z.literal(1),
-  endpoint: z.literal('SYMPTOM_EVIDENCE'),
-  investigationId: z.string().uuid(),
-  symptomId: z.string().uuid(),
-  filters: z.object({
-    itemKind: EvidenceItemKindSchema.nullable(),
-    factStatus: RepositoryFactStatusSchema.nullable(),
-  }),
-  hopDistance: z.number().int().min(0),
-  relevanceScore: z.number().int().min(0),
-  evidenceKey: Sha256HexSchema,
-});
+export const SymptomEvidenceCursorSchema = z
+  .object({
+    v: z.literal(1),
+    endpoint: z.literal('SYMPTOM_EVIDENCE'),
+    investigationId: z.string().uuid(),
+    symptomId: z.string().uuid(),
+    filters: z
+      .object({
+        itemKind: EvidenceItemKindSchema.nullable(),
+        factStatus: RepositoryFactStatusSchema.nullable(),
+      })
+      .strict(),
+    hopDistance: z.number().int().min(0),
+    relevanceScore: z.number().int().min(0),
+    evidenceKey: Sha256HexSchema,
+  })
+  .strict();
 export type SymptomEvidenceCursor = z.infer<typeof SymptomEvidenceCursorSchema>;
 
 export const ListEvidenceItemsResponseSchema = z.object({

@@ -3233,7 +3233,9 @@ describe('repository-indexing PostgreSQL integration', () => {
     const investigationEvtId = randomUUID();
     const ingestionEvtId = randomUUID();
     const staleInvestigationEvtId = randomUUID();
-    const initialAvailableAt = new Date(Date.now() - 10_000);
+    const dbNowRows = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW() AS now`;
+    const dbNowMs = dbNowRows[0]!.now.getTime();
+    const initialAvailableAt = new Date(dbNowMs - 10_000);
     const { repo, rev, inv } = await seedRepoRevisionInventory({ withEligibleFile: true });
     const index = await prisma.repositoryIndex.create({
       data: {
@@ -3290,7 +3292,7 @@ describe('repository-indexing PostgreSQL integration', () => {
           eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
           aggregateType: 'Investigation',
           aggregateId: investigation.id,
-          availableAt: new Date(Date.now() - 7_000),
+          availableAt: new Date(dbNowMs - 7_000),
           payload: {
             schemaVersion: 'v1',
             investigationId: investigation.id,
@@ -3309,7 +3311,7 @@ describe('repository-indexing PostgreSQL integration', () => {
           eventType: OUTBOX_EVENT_INVESTIGATION_REQUESTED,
           aggregateType: 'Investigation',
           aggregateId: investigation.id,
-          availableAt: new Date(Date.now() - 5_000),
+          availableAt: new Date(dbNowMs - 5_000),
           payload: {
             schemaVersion: 'v1',
             investigationId: investigation.id,
@@ -3328,7 +3330,7 @@ describe('repository-indexing PostgreSQL integration', () => {
           eventType: OUTBOX_EVENT_INGESTION_REQUESTED,
           aggregateType: 'RepositoryIngestion',
           aggregateId: randomUUID(),
-          availableAt: new Date(Date.now() - 3_000),
+          availableAt: new Date(dbNowMs - 3_000),
           payload: {
             schemaVersion: 'v1',
             ingestionId: randomUUID(),
