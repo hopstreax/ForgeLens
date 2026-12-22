@@ -229,6 +229,30 @@ export const InvestigationDtoSchema = z.object({
 });
 export type InvestigationDto = z.infer<typeof InvestigationDtoSchema>;
 
+export const InvestigationEvidenceCountsDtoSchema = z.object({
+  items: z.number().int().min(0),
+  edges: z.number().int().min(0),
+  provenance: z.number().int().min(0),
+});
+export type InvestigationEvidenceCountsDto = z.infer<typeof InvestigationEvidenceCountsDtoSchema>;
+
+export const InvestigationSummaryDtoSchema = InvestigationDtoSchema.extend({
+  attemptCount: z.number().int().min(0),
+  startedAt: z.string().datetime().nullable(),
+  completedAt: z.string().datetime().nullable(),
+  durationMs: z.number().int().min(0).nullable(),
+  errorCode: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  evidenceCounts: InvestigationEvidenceCountsDtoSchema.nullable(),
+});
+export type InvestigationSummaryDto = z.infer<typeof InvestigationSummaryDtoSchema>;
+
+export const GetInvestigationResponseSchema = z.object({
+  contractVersion: z.literal(INVESTIGATION_CONTRACT_VERSION),
+  investigation: InvestigationSummaryDtoSchema,
+});
+export type GetInvestigationResponse = z.infer<typeof GetInvestigationResponseSchema>;
+
 export const CreateInvestigationResponseSchema = z.object({
   contractVersion: z.literal(INVESTIGATION_CONTRACT_VERSION),
   investigation: InvestigationDtoSchema,

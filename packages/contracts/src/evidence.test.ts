@@ -5,8 +5,14 @@ import {
   computeEvidenceItemKey,
   computeEvidenceProvenanceKey,
   EVIDENCE_BUILDER_VERSION,
+  EvidenceEdgeCursorSchema,
+  EvidenceItemCursorSchema,
   InvestigationEvidenceEdgeDtoSchema,
   InvestigationEvidenceItemDtoSchema,
+  ListEvidenceEdgesQuerySchema,
+  ListEvidenceItemsQuerySchema,
+  ListSymptomEvidenceQuerySchema,
+  SymptomEvidenceCursorSchema,
 } from './evidence.js';
 
 describe('evidence contracts', () => {
@@ -138,5 +144,58 @@ describe('evidence contracts', () => {
       createdAt: new Date().toISOString(),
     });
     expect(edge.relationType).toBe('CALLS');
+  });
+
+  it('validates read query bounds and cursor schemas', () => {
+    expect(ListEvidenceItemsQuerySchema.parse({}).limit).toBe(50);
+    expect(() => ListEvidenceItemsQuerySchema.parse({ limit: 0 })).toThrow();
+    expect(() => ListEvidenceItemsQuerySchema.parse({ limit: 101 })).toThrow();
+    expect(ListEvidenceEdgesQuerySchema.parse({ limit: '25' }).limit).toBe(25);
+    expect(ListSymptomEvidenceQuerySchema.parse({ limit: '10' }).limit).toBe(10);
+
+    const itemCursor = EvidenceItemCursorSchema.parse({
+      v: 1,
+      endpoint: 'EVIDENCE_ITEMS',
+      investigationId: invId,
+      filters: {
+        itemKind: null,
+        factStatus: null,
+        attributionSummary: null,
+        hopDistance: null,
+      },
+      hopDistance: 0,
+      relevanceScore: 1000,
+      evidenceKey: 'a'.repeat(64),
+    });
+    expect(itemCursor.endpoint).toBe('EVIDENCE_ITEMS');
+
+    const edgeCursor = EvidenceEdgeCursorSchema.parse({
+      v: 1,
+      endpoint: 'EVIDENCE_EDGES',
+      investigationId: invId,
+      filters: {
+        relationType: null,
+        factStatus: null,
+        directionFromSeed: null,
+      },
+      hopDistance: 1,
+      edgeKey: 'b'.repeat(64),
+    });
+    expect(edgeCursor.endpoint).toBe('EVIDENCE_EDGES');
+
+    const symCursor = SymptomEvidenceCursorSchema.parse({
+      v: 1,
+      endpoint: 'SYMPTOM_EVIDENCE',
+      investigationId: invId,
+      symptomId: '22222222-2222-4222-8222-222222222222',
+      filters: {
+        itemKind: null,
+        factStatus: null,
+      },
+      hopDistance: 0,
+      relevanceScore: 800,
+      evidenceKey: 'c'.repeat(64),
+    });
+    expect(symCursor.endpoint).toBe('SYMPTOM_EVIDENCE');
   });
 });
