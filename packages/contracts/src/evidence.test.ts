@@ -208,20 +208,14 @@ describe('evidence contracts', () => {
     expect(() => EvidenceEdgeCursorSchema.parse({ ...edgeCursor, extra: 'tampered' })).toThrow();
     expect(() => SymptomEvidenceCursorSchema.parse({ ...symCursor, extra: 'tampered' })).toThrow();
 
-    expect(() =>
-      EvidenceItemCursorSchema.parse({ ...itemCursor, extra: 'tampered' }),
-    ).toThrow();
+    expect(() => EvidenceItemCursorSchema.parse({ ...itemCursor, extra: 'tampered' })).toThrow();
     expect(() =>
       EvidenceItemCursorSchema.parse({
         ...itemCursor,
         filters: { ...itemCursor.filters, extraFilter: true },
       }),
     ).toThrow();
-    expect(() =>
-      EvidenceEdgeCursorSchema.parse({ ...edgeCursor, extra: 'tampered' }),
-    ).toThrow();
-    expect(() =>
-      SymptomEvidenceCursorSchema.parse({ ...symCursor, extra: 'tampered' }),
-    ).toThrow();
+    expect(() => EvidenceEdgeCursorSchema.parse({ ...edgeCursor, extra: 'tampered' })).toThrow();
+    expect(() => SymptomEvidenceCursorSchema.parse({ ...symCursor, extra: 'tampered' })).toThrow();
   });
 });
