@@ -123,6 +123,40 @@ enum InvestigationStatus {
   CANCELLED
 }
 
+enum HypothesisRunStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  PARTIAL
+  FAILED
+  CANCELLED
+}
+
+enum HypothesisEvidenceStance {
+  SUPPORTING
+  CONTRADICTING
+  CONTEXTUAL
+}
+
+enum HypothesisConfidenceLabel {
+  HIGH
+  MEDIUM
+  LOW
+  SPECULATIVE
+}
+
+enum HypothesisGroundingStatus {
+  WEAKLY_GROUNDED
+  PARTIALLY_GROUNDED
+  FULLY_GROUNDED
+}
+
+enum HypothesisSymptomAttributionKind {
+  DIRECT_PROVENANCE
+  INDIRECT_EVIDENCE_SUPPORTED
+  MODEL_CLAIMED_UNVERIFIED
+}
+
 enum LocalizationMatchKind {
   FILE_LINE_HIT
   EXACT_PATH
@@ -802,6 +836,7 @@ model Investigation {
   evidenceItems       InvestigationEvidenceItem[]
   evidenceEdges       InvestigationEvidenceEdge[]
   evidenceProvenance  InvestigationEvidenceProvenance[]
+  hypothesisRuns      InvestigationHypothesisRun[]
 
   @@unique([repositoryId, idempotencyKey])
   @@unique([id, indexId, generation])
@@ -819,8 +854,9 @@ model InvestigationSymptom {
   ordinal         Int
   description     String
   createdAt          DateTime                          @default(now()) @map("created_at")
-  localizations      InvestigationLocalization[]
-  evidenceProvenance InvestigationEvidenceProvenance[]
+  localizations          InvestigationLocalization[]
+  evidenceProvenance     InvestigationEvidenceProvenance[]
+  hypothesisSymptomLinks InvestigationHypothesisSymptomLink[]
 
   @@unique([investigationId, id])
   @@unique([investigationId, ordinal])
@@ -883,9 +919,10 @@ model InvestigationEvidenceItem {
   fileOutcomeId        String?                         @map("file_outcome_id")
   fileOutcome          RepositoryIndexFileOutcome?     @relation(fields: [indexId, generation, fileOutcomeId], references: [indexId, generation, id], onDelete: NoAction, onUpdate: NoAction)
   createdAt            DateTime                        @default(now()) @map("created_at")
-  outgoingEdges        InvestigationEvidenceEdge[]     @relation("EvidenceEdgeSource")
-  incomingEdges        InvestigationEvidenceEdge[]     @relation("EvidenceEdgeTarget")
-  provenance           InvestigationEvidenceProvenance[]
+  outgoingEdges           InvestigationEvidenceEdge[]          @relation("EvidenceEdgeSource")
+  incomingEdges           InvestigationEvidenceEdge[]          @relation("EvidenceEdgeTarget")
+  provenance              InvestigationEvidenceProvenance[]
+  hypothesisEvidenceLinks InvestigationHypothesisEvidenceLink[]
 
   @@unique([investigationId, id])
   @@unique([investigationId, indexId, generation, id])
@@ -917,9 +954,11 @@ model InvestigationEvidenceEdge {
   symbolEdgeId      String?                   @map("symbol_edge_id") @db.VarChar(64)
   symbolEdge        RepositorySymbolEdge?     @relation(fields: [indexId, generation, symbolEdgeId], references: [indexId, generation, edgeId], onDelete: NoAction, onUpdate: NoAction)
   moduleEdgeId      String?                   @map("module_edge_id")
-  moduleEdge        RepositoryModuleEdge?     @relation(fields: [indexId, generation, moduleEdgeId], references: [indexId, generation, id], onDelete: NoAction, onUpdate: NoAction)
-  createdAt         DateTime                  @default(now()) @map("created_at")
+  moduleEdge          RepositoryModuleEdge?                @relation(fields: [indexId, generation, moduleEdgeId], references: [indexId, generation, id], onDelete: NoAction, onUpdate: NoAction)
+  createdAt           DateTime                             @default(now()) @map("created_at")
+  hypothesisEdgeLinks InvestigationHypothesisEdgeLink[]
 
+  @@unique([investigationId, id])
   @@unique([investigationId, edgeKey])
   @@index([investigationId, relationType])
   @@index([investigationId, sourceItemId])
@@ -952,4 +991,186 @@ model InvestigationEvidenceProvenance {
   @@index([investigationId, symptomId])
   @@index([evidenceItemId])
   @@map("investigation_evidence_provenance")
+}
+
+/// Versioned, idempotent root-cause hypothesis generation run pinned to a COMPLETED Investigation.
+model InvestigationHypothesisRun {
+  id                      String                             @id @default(uuid())
+  investigationId         String                             @map("investigation_id")
+  indexId                 String                             @map("index_id")
+  generation              Int
+  investigation           Investigation                      @relation(fields: [investigationId, indexId, generation], references: [id, indexId, generation], onDelete: Cascade)
+  idempotencyKey          String                             @map("idempotency_key")
+  runDigest               String                             @map("run_digest") @db.VarChar(64)
+  evidenceBuildDigest     String                             @map("evidence_build_digest") @db.VarChar(64)
+  status                  HypothesisRunStatus                @default(QUEUED)
+  attemptCount            Int                                @default(0) @map("attempt_count")
+  providerAttemptCount    Int                                @default(0) @map("provider_attempt_count")
+  shutdownRequeueCount    Int                                @default(0) @map("shutdown_requeue_count")
+  claimToken              String?                            @map("claim_token")
+  leaseExpiresAt          DateTime?                          @map("lease_expires_at")
+  queuedOutboxEventId     String?                            @map("queued_outbox_event_id")
+  errorCode               String?                            @map("error_code")
+  errorMessage            String?                            @map("error_message")
+  modelProvider           String                             @map("model_provider")
+  modelId                 String                             @map("model_id")
+  modelParamsJson         Json                               @default("{}") @map("model_params_json")
+  promptVersion           String                             @map("prompt_version")
+  promptHash              String                             @map("prompt_hash") @db.VarChar(64)
+  outputSchemaVersion     String                             @map("output_schema_version")
+  providerRequestId       String?                            @map("provider_request_id")
+  selectionDigest         String                             @map("selection_digest") @db.VarChar(64)
+  validatedResponseDigest String?                            @map("validated_response_digest") @db.VarChar(64)
+  validatedResponseBytes  Int?                               @map("validated_response_bytes")
+  validatedResponseJson   Json?                              @map("validated_response_json")
+  selectionTruncated      Boolean                            @default(false) @map("selection_truncated")
+  snippetTruncated        Boolean                            @default(false) @map("snippet_truncated")
+  selectedItemCount       Int                                @default(0) @map("selected_item_count")
+  selectedEdgeCount       Int                                @default(0) @map("selected_edge_count")
+  selectedSnippetCount    Int                                @default(0) @map("selected_snippet_count")
+  rejectedClaimCount      Int                                @default(0) @map("rejected_claim_count")
+  startedAt               DateTime?                          @map("started_at")
+  completedAt             DateTime?                          @map("completed_at")
+  durationMs              Int?                               @map("duration_ms")
+  createdAt               DateTime                           @default(now()) @map("created_at")
+  updatedAt               DateTime                           @updatedAt @map("updated_at")
+  snippets                InvestigationHypothesisSnippet[]
+  hypotheses              InvestigationHypothesis[]
+
+  @@unique([investigationId, idempotencyKey])
+  @@unique([id, investigationId, indexId, generation])
+  @@index([investigationId, createdAt])
+  @@index([status, leaseExpiresAt])
+  @@map("investigation_hypothesis_runs")
+}
+
+/// Immutable run-scoped source snippet metadata hydrated from the pinned repository commit snapshot.
+model InvestigationHypothesisSnippet {
+  id              String                             @id @default(uuid())
+  hypothesisRunId String                             @map("hypothesis_run_id")
+  investigationId String                             @map("investigation_id")
+  indexId         String                             @map("index_id")
+  generation      Int
+  hypothesisRun   InvestigationHypothesisRun         @relation(fields: [hypothesisRunId, investigationId, indexId, generation], references: [id, investigationId, indexId, generation], onDelete: Cascade, map: "fk_inv_hyp_snip_run")
+  snippetKey      String                             @map("snippet_key") @db.VarChar(64)
+  alias           String                             @db.VarChar(16)
+  filePath        String                             @map("file_path")
+  objectSha       String                             @map("object_sha") @db.VarChar(64)
+  commitSha       String                             @map("commit_sha") @db.VarChar(40)
+  startLine       Int                                @map("start_line")
+  endLine         Int                                @map("end_line")
+  snippetSha256   String                             @map("snippet_sha256") @db.VarChar(64)
+  createdAt       DateTime                           @default(now()) @map("created_at")
+  snippetLinks    InvestigationHypothesisSnippetLink[]
+
+  @@unique([hypothesisRunId, snippetKey])
+  @@unique([hypothesisRunId, alias])
+  @@unique([hypothesisRunId, investigationId, id])
+  @@map("investigation_hypothesis_snippets")
+}
+
+/// Deterministically ranked, grounded root-cause hypothesis produced by an InvestigationHypothesisRun.
+model InvestigationHypothesis {
+  id                     String                              @id @default(uuid())
+  hypothesisRunId        String                              @map("hypothesis_run_id")
+  investigationId        String                              @map("investigation_id")
+  indexId                String                              @map("index_id")
+  generation             Int
+  hypothesisRun          InvestigationHypothesisRun          @relation(fields: [hypothesisRunId, investigationId, indexId, generation], references: [id, investigationId, indexId, generation], onDelete: Cascade, map: "fk_inv_hyp_run")
+  hypothesisKey          String                              @map("hypothesis_key") @db.VarChar(64)
+  causalClaimFingerprint String                              @map("causal_claim_fingerprint") @db.VarChar(64)
+  rank                   Int
+  title                  String
+  summary                String
+  mechanism              String
+  rankingScore           Int                                 @map("ranking_score")
+  modelConfidence        HypothesisConfidenceLabel           @map("model_confidence")
+  groundingStatus        HypothesisGroundingStatus           @map("grounding_status")
+  rejectedRefCount       Int                                 @default(0) @map("rejected_ref_count")
+  missingEvidenceJson    Json                                @default("[]") @map("missing_evidence_json")
+  ambiguitiesJson        Json                                @default("[]") @map("ambiguities_json")
+  createdAt              DateTime                            @default(now()) @map("created_at")
+  evidenceLinks          InvestigationHypothesisEvidenceLink[]
+  edgeLinks              InvestigationHypothesisEdgeLink[]
+  snippetLinks           InvestigationHypothesisSnippetLink[]
+  symptomLinks           InvestigationHypothesisSymptomLink[]
+
+  @@unique([hypothesisRunId, hypothesisKey])
+  @@unique([hypothesisRunId, rank])
+  @@unique([hypothesisRunId, investigationId, id])
+  @@map("investigation_hypotheses")
+}
+
+/// Traceability link from an InvestigationHypothesis to a persisted InvestigationEvidenceItem (E#).
+model InvestigationHypothesisEvidenceLink {
+  id              String                    @id @default(uuid())
+  hypothesisRunId String                    @map("hypothesis_run_id")
+  hypothesisId    String                    @map("hypothesis_id")
+  investigationId String                    @map("investigation_id")
+  hypothesis      InvestigationHypothesis   @relation(fields: [hypothesisRunId, investigationId, hypothesisId], references: [hypothesisRunId, investigationId, id], onDelete: Cascade, map: "fk_inv_hyp_ev_link_hyp")
+  evidenceItemId  String                    @map("evidence_item_id")
+  evidenceItem    InvestigationEvidenceItem @relation(fields: [investigationId, evidenceItemId], references: [investigationId, id], onDelete: Cascade, onUpdate: NoAction, map: "fk_inv_hyp_ev_link_item")
+  stance          HypothesisEvidenceStance
+  rationale       String
+  createdAt       DateTime                  @default(now()) @map("created_at")
+
+  @@unique([hypothesisId, evidenceItemId, stance])
+  @@index([hypothesisRunId, hypothesisId])
+  @@index([investigationId, evidenceItemId])
+  @@map("investigation_hypothesis_evidence_links")
+}
+
+/// Traceability link from an InvestigationHypothesis to a persisted InvestigationEvidenceEdge (R#).
+model InvestigationHypothesisEdgeLink {
+  id              String                    @id @default(uuid())
+  hypothesisRunId String                    @map("hypothesis_run_id")
+  hypothesisId    String                    @map("hypothesis_id")
+  investigationId String                    @map("investigation_id")
+  hypothesis      InvestigationHypothesis   @relation(fields: [hypothesisRunId, investigationId, hypothesisId], references: [hypothesisRunId, investigationId, id], onDelete: Cascade, map: "fk_inv_hyp_edge_link_hyp")
+  evidenceEdgeId  String                    @map("evidence_edge_id")
+  evidenceEdge    InvestigationEvidenceEdge @relation(fields: [investigationId, evidenceEdgeId], references: [investigationId, id], onDelete: Cascade, onUpdate: NoAction, map: "fk_inv_hyp_edge_link_edge")
+  stance          HypothesisEvidenceStance
+  rationale       String
+  createdAt       DateTime                  @default(now()) @map("created_at")
+
+  @@unique([hypothesisId, evidenceEdgeId, stance])
+  @@index([hypothesisRunId, hypothesisId])
+  @@index([investigationId, evidenceEdgeId])
+  @@map("investigation_hypothesis_edge_links")
+}
+
+/// Traceability link from an InvestigationHypothesis to a run-scoped InvestigationHypothesisSnippet (S#).
+model InvestigationHypothesisSnippetLink {
+  id              String                       @id @default(uuid())
+  hypothesisRunId String                       @map("hypothesis_run_id")
+  hypothesisId    String                       @map("hypothesis_id")
+  investigationId String                       @map("investigation_id")
+  hypothesis      InvestigationHypothesis      @relation(fields: [hypothesisRunId, investigationId, hypothesisId], references: [hypothesisRunId, investigationId, id], onDelete: Cascade, map: "fk_inv_hyp_snip_link_hyp")
+  snippetId       String                       @map("snippet_id")
+  snippet         InvestigationHypothesisSnippet @relation(fields: [hypothesisRunId, investigationId, snippetId], references: [hypothesisRunId, investigationId, id], onDelete: Cascade, onUpdate: NoAction, map: "fk_inv_hyp_snip_link_snip")
+  stance          HypothesisEvidenceStance
+  rationale       String
+  createdAt       DateTime                     @default(now()) @map("created_at")
+
+  @@unique([hypothesisId, snippetId, stance])
+  @@index([hypothesisRunId, hypothesisId])
+  @@map("investigation_hypothesis_snippet_links")
+}
+
+/// Symptom-coverage link from an InvestigationHypothesis to an InvestigationSymptom.
+model InvestigationHypothesisSymptomLink {
+  id              String                           @id @default(uuid())
+  hypothesisRunId String                           @map("hypothesis_run_id")
+  hypothesisId    String                           @map("hypothesis_id")
+  investigationId String                           @map("investigation_id")
+  hypothesis      InvestigationHypothesis          @relation(fields: [hypothesisRunId, investigationId, hypothesisId], references: [hypothesisRunId, investigationId, id], onDelete: Cascade, map: "fk_inv_hyp_sym_link_hyp")
+  symptomId       String                           @map("symptom_id")
+  symptom         InvestigationSymptom             @relation(fields: [investigationId, symptomId], references: [investigationId, id], onDelete: Cascade, onUpdate: NoAction, map: "fk_inv_hyp_sym_link_sym")
+  claimedByModel  Boolean                          @default(true) @map("claimed_by_model")
+  attributionKind HypothesisSymptomAttributionKind @map("attribution_kind")
+  createdAt       DateTime                         @default(now()) @map("created_at")
+
+  @@unique([hypothesisId, symptomId])
+  @@index([investigationId, symptomId])
+  @@map("investigation_hypothesis_symptom_links")
 }
